@@ -10,12 +10,21 @@ export interface NoteEvent {
   pitch: number;
   /** Start time in beats from start of song (0-indexed) */
   startBeat: number;
-  /** Duration in beats */
+  /** Duration in beats (key-press duration for clean visuals) */
   durationBeats: number;
+  /** Optional pedal-extended duration in beats for realistic acoustic playback */
+  sustainBeats?: number;
   /** Velocity 0-127 */
   velocity: number;
   /** Assigned hand for visual color-coding & LH/RH muting */
   hand: Hand;
+}
+
+export interface PedalEvent {
+  /** Sustain pedal down beat */
+  startBeat: number;
+  /** Sustain pedal up beat */
+  endBeat: number;
 }
 
 export interface ChordEvent {
@@ -56,6 +65,8 @@ export interface SongData {
   totalBeats: number;
   notes: NoteEvent[];
   chords: ChordEvent[];
+  /** Optional CC64 sustain pedal intervals from MIDI transcription */
+  pedalEvents?: PedalEvent[];
   /** Optional attached real audio stems */
   stems?: SongStems;
   /** Source metadata (demo, midi, gig-pack) */

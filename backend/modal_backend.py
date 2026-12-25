@@ -80,13 +80,56 @@ def _split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
             {
                 "id": f"n-{i}",
                 "pitch": int(p),
-                "startBeat": round(float(rn["startBeat"]), 3),
-                "durationBeats": round(max(0.15, float(rn["durationBeats"])), 3),
+                "startBeat": round(float(rn["startBeat"]), 4),
+                "durationBeats": round(max(0.12, float(rn["durationBeats"])), 4),
+                "sustainBeats": round(max(0.12, float(rn.get("sustainBeats", rn["durationBeats"]))), 4),
                 "velocity": int(rn["velocity"]),
                 "hand": hand,
             }
         )
     return out
+
+
+def _extract_pedal_intervals(control_changes: list, total_sec: float) -> list[tuple[float, float]]:
+    """Convert MIDI CC64 sustain events into (start_sec, end_sec) intervals."""
+    cc64 = sorted(
+        (cc for cc in control_changes if getattr(cc, "number", None) == 64),
+        key=lambda c: c.time,
+    )
+    intervals: list[tuple[float, float]] = []
+    down_at: float | None = None
+    for cc in cc64:
+        if cc.value >= 64 and down_at is None:
+            down_at = float(cc.time)
+        elif cc.value < 64 and down_at is not None:
+            if cc.time > down_at + 0.02:
+                intervals.append((down_at, float(cc.time)))
+            down_at = None
+    if down_at is not None and total_sec > down_at + 0.02:
+        intervals.append((down_at, total_sec))
+    return intervals
+
+
+def _apply_sustain_pedal(raw_notes_sec: list[dict], pedal_intervals: list[tuple[float, float]]) -> None:
+    """Compute sustain_end_sec per note using CC64 pedal intervals and same-pitch re-articulation."""
+    by_pitch: dict[int, list[dict]] = {}
+    for rn in raw_notes_sec:
+        by_pitch.setdefault(rn["pitch"], []).append(rn)
+    for pitch_notes in by_pitch.values():
+        pitch_notes.sort(key=lambda x: x["start"])
+        for idx, rn in enumerate(pitch_notes):
+            sustain_end = rn["end"]
+            for p_start, p_end in pedal_intervals:
+                # If the note is still sounding while the pedal is held, extend it to pedal release
+                if p_start <= sustain_end and p_end > sustain_end:
+                    sustain_end = p_end
+            # Stop sustain just before the same pitch is struck again so re-played notes articulate cleanly
+            if idx + 1 < len(pitch_notes):
+                next_start = pitch_notes[idx + 1]["start"]
+                if sustain_end > next_start - 0.01:
+                    sustain_end = max(rn["end"], next_start - 0.01)
+            # Safety cap so a stuck pedal never rings forever
+            rn["sustain_end"] = min(sustain_end, rn["start"] + 8.0)
 
 
 def _infer_bar_chords(notes: list[dict], total_beats: int, beats_per_bar: int = 4) -> list[dict]:
@@ -169,24 +212,59 @@ def _run_transcription_pipeline(
     bpm = max(40, min(220, round(bpm_val)))
 
     pm = pretty_midi.PrettyMIDI(str(mid_path))
-    raw_notes: list[dict] = []
+    raw_notes_sec: list[dict] = []
+    pedal_intervals: list[tuple[float, float]] = []
+    audio_dur = float(len(y)) / float(sr) if sr else 0.0
+
     for inst in pm.instruments:
         if inst.is_drum:
             continue
+        inst_pedals = _extract_pedal_intervals(inst.control_changes, audio_dur)
+        pedal_intervals.extend(inst_pedals)
+        inst_notes: list[dict] = []
         for n in inst.notes:
-            raw_notes.append(
+            inst_notes.append(
                 {
-                    "pitch": n.pitch,
-                    "startBeat": n.start * bpm / 60.0,
-                    "durationBeats": max(0.15, (n.end - n.start) * bpm / 60.0),
-                    "velocity": n.velocity,
+                    "pitch": int(n.pitch),
+                    "start": float(n.start),
+                    "end": max(float(n.start) + 0.05, float(n.end)),
+                    "velocity": int(n.velocity),
                 }
             )
+        _apply_sustain_pedal(inst_notes, inst_pedals)
+        raw_notes_sec.extend(inst_notes)
+
+    raw_notes: list[dict] = []
+    for rn in raw_notes_sec:
+        s_beat = rn["start"] * bpm / 60.0
+        d_beat = max(0.12, (rn["end"] - rn["start"]) * bpm / 60.0)
+        sus_beat = max(d_beat, (rn.get("sustain_end", rn["end"]) - rn["start"]) * bpm / 60.0)
+        raw_notes.append(
+            {
+                "pitch": rn["pitch"],
+                "startBeat": s_beat,
+                "durationBeats": d_beat,
+                "sustainBeats": sus_beat,
+                "velocity": rn["velocity"],
+            }
+        )
 
     notes = _split_hands_dynamic(raw_notes)
-    max_beat = max((n["startBeat"] + n["durationBeats"] for n in notes), default=16.0)
-    total_beats = int(math.ceil(max_beat / 4.0) * 4)
+    max_beat = max(
+        (n["startBeat"] + max(n["durationBeats"], n.get("sustainBeats", 0.0)) for n in notes),
+        default=16.0,
+    )
+    total_beats = int(math.ceil(max(max_beat, audio_dur * bpm / 60.0) / 4.0) * 4)
     chords = _infer_bar_chords(notes, total_beats, 4)
+
+    pedal_intervals.sort(key=lambda iv: iv[0])
+    pedal_events = [
+        {
+            "startBeat": round(p_start * bpm / 60.0, 4),
+            "endBeat": round(p_end * bpm / 60.0, 4),
+        }
+        for p_start, p_end in pedal_intervals
+    ]
 
     song_data = {
         "id": f"modal-{slug}",
@@ -203,6 +281,7 @@ def _run_transcription_pipeline(
         "totalBeats": total_beats,
         "notes": notes,
         "chords": chords,
+        "pedalEvents": pedal_events,
         "source": "gig-pack",
     }
 

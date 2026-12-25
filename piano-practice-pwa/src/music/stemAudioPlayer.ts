@@ -7,13 +7,20 @@ interface LoadedStem {
   buffer: AudioBuffer;
   url: string;
   name: string;
+  sourceNode: AudioBufferSourceNode | null;
   shifter: PitchShifter | null;
   gainNode: GainNode | null;
 }
 
 /**
- * Real-time dual-stem MP3/WAV player (`isolated_piano.mp3` + `band_minus_piano.mp3`)
- * powered by SoundTouchJS PitchShifter for independent tempo & pitch-shift transpose.
+ * Dual-stem MP3/WAV player (`isolated_piano.mp3` + `band_minus_piano.mp3`).
+ *
+ * - When `semitones === 0` and `tempo === 1.0`, uses a native zero-latency
+ *   `AudioBufferSourceNode` locked directly to `AudioContext.currentTime` for
+ *   studio audio quality and 0ms drift against MIDI piano notes & chords.
+ * - When pitch-shifting or tempo-scaling is active, uses SoundTouchJS `PitchShifter`.
+ * - Exposes `getCurrentTimeSec()` so the visual/MIDI playback clock stays locked
+ *   to the real audio stem instead of drifting on mobile frames.
  */
 class StemAudioPlayer {
   private stems: Record<StemSlot, LoadedStem | null> = {
@@ -25,7 +32,10 @@ class StemAudioPlayer {
   private tempo = 1.0;
   private volumes: Record<StemSlot, number> = { piano: 0.92, band: 0.85 };
   private muted: Record<StemSlot, boolean> = { piano: false, band: false };
+  private startOffsetSec = 0;
+  private startCtxTime = 0;
   private currentSec = 0;
+  private usingNative = false;
 
   public async loadStemFile(slot: StemSlot, file: File): Promise<{ name: string; duration: number }> {
     const ctx = audioEngine.ensureContext();
@@ -38,12 +48,13 @@ class StemAudioPlayer {
       buffer: audioBuffer,
       url,
       name: file.name,
+      sourceNode: null,
       shifter: null,
       gainNode: null,
     };
 
     if (this.isPlaying) {
-      this.startSlot(slot, this.currentSec);
+      this.startSlot(slot, this.getCurrentTimeSec());
     }
 
     return { name: file.name, duration: audioBuffer.duration };
@@ -61,12 +72,13 @@ class StemAudioPlayer {
       buffer: audioBuffer,
       url,
       name,
+      sourceNode: null,
       shifter: null,
       gainNode: null,
     };
 
     if (this.isPlaying) {
-      this.startSlot(slot, this.currentSec);
+      this.startSlot(slot, this.getCurrentTimeSec());
     }
 
     return { name, duration: audioBuffer.duration };
@@ -78,11 +90,12 @@ class StemAudioPlayer {
       buffer: audioBuffer,
       url: '',
       name,
+      sourceNode: null,
       shifter: null,
       gainNode: null,
     };
     if (this.isPlaying) {
-      this.startSlot(slot, this.currentSec);
+      this.startSlot(slot, this.getCurrentTimeSec());
     }
   }
 
@@ -100,6 +113,7 @@ class StemAudioPlayer {
     this.unloadStem('band');
     this.isPlaying = false;
     this.currentSec = 0;
+    this.startOffsetSec = 0;
   }
 
   public hasAnyStem(): boolean {
@@ -120,8 +134,37 @@ class StemAudioPlayer {
     return Math.max(p, b);
   }
 
+  /**
+   * Returns the exact playback position (in song seconds) anchored to `AudioContext.currentTime`.
+   */
+  public getCurrentTimeSec(): number {
+    if (!this.isPlaying || !this.hasAnyStem()) {
+      return this.currentSec;
+    }
+    const ctx = audioEngine.getContext();
+    if (!ctx) return this.currentSec;
+    const elapsed = Math.max(0, ctx.currentTime - this.startCtxTime);
+    const pos = this.startOffsetSec + elapsed * this.tempo;
+    this.currentSec = Math.min(this.getDurationSec(), pos);
+    return this.currentSec;
+  }
+
+  private shouldUseNative(): boolean {
+    return this.semitones === 0 && Math.abs(this.tempo - 1.0) < 0.001;
+  }
+
   public setTranspose(semitones: number): void {
+    const changed = this.semitones !== semitones;
     this.semitones = semitones;
+    if (!changed) return;
+
+    if (this.isPlaying) {
+      const wantNative = this.shouldUseNative();
+      if (wantNative !== this.usingNative) {
+        this.restartAllAt(this.getCurrentTimeSec());
+        return;
+      }
+    }
     for (const slot of ['piano', 'band'] as const) {
       const s = this.stems[slot]?.shifter;
       if (s) s.pitchSemitones = semitones;
@@ -129,7 +172,23 @@ class StemAudioPlayer {
   }
 
   public setTempo(tempo: number): void {
-    this.tempo = Math.max(0.25, Math.min(2.0, tempo));
+    const clamped = Math.max(0.25, Math.min(2.0, tempo));
+    const cur = this.isPlaying ? this.getCurrentTimeSec() : this.currentSec;
+    this.tempo = clamped;
+
+    if (this.isPlaying) {
+      const wantNative = this.shouldUseNative();
+      if (wantNative !== this.usingNative) {
+        this.restartAllAt(cur);
+        return;
+      }
+      // Keep the anchor continuous across tempo changes
+      const ctx = audioEngine.getContext();
+      if (ctx) {
+        this.startOffsetSec = cur;
+        this.startCtxTime = ctx.currentTime;
+      }
+    }
     for (const slot of ['piano', 'band'] as const) {
       const s = this.stems[slot]?.shifter;
       if (s) s.tempo = this.tempo;
@@ -158,11 +217,13 @@ class StemAudioPlayer {
   public play(startSec: number): void {
     this.currentSec = Math.max(0, startSec);
     this.isPlaying = true;
-    this.startSlot('piano', this.currentSec);
-    this.startSlot('band', this.currentSec);
+    this.restartAllAt(this.currentSec);
   }
 
   public pause(): void {
+    if (this.isPlaying) {
+      this.currentSec = this.getCurrentTimeSec();
+    }
     this.isPlaying = false;
     this.stopSlot('piano');
     this.stopSlot('band');
@@ -171,16 +232,16 @@ class StemAudioPlayer {
   public seek(targetSec: number): void {
     this.currentSec = Math.max(0, targetSec);
     if (!this.isPlaying) return;
+    this.restartAllAt(this.currentSec);
+  }
 
-    for (const slot of ['piano', 'band'] as const) {
-      const stem = this.stems[slot];
-      if (!stem?.shifter) continue;
-      const dur = stem.buffer.duration;
-      if (dur > 0) {
-        const pct = Math.max(0, Math.min(99.9, (this.currentSec / dur) * 100));
-        stem.shifter.percentagePlayed = pct;
-      }
-    }
+  private restartAllAt(startSec: number): void {
+    const ctx = audioEngine.ensureContext();
+    this.usingNative = this.shouldUseNative();
+    this.startOffsetSec = Math.max(0, startSec);
+    this.startCtxTime = ctx.currentTime;
+    this.startSlot('piano', this.startOffsetSec);
+    this.startSlot('band', this.startOffsetSec);
   }
 
   private startSlot(slot: StemSlot, startSec: number): void {
@@ -193,11 +254,28 @@ class StemAudioPlayer {
     gainNode.gain.value = this.muted[slot] ? 0 : this.volumes[slot];
     gainNode.connect(ctx.destination);
 
-    const shifter = new PitchShifter(ctx, stem.buffer, 4096);
+    const dur = stem.buffer.duration;
+    if (startSec >= dur) {
+      stem.gainNode = gainNode;
+      return;
+    }
+
+    if (this.usingNative) {
+      // Zero-latency, studio-quality native Web Audio playback synced to ctx.currentTime
+      const source = ctx.createBufferSource();
+      source.buffer = stem.buffer;
+      source.connect(gainNode);
+      source.start(ctx.currentTime, Math.max(0, startSec));
+      stem.sourceNode = source;
+      stem.gainNode = gainNode;
+      return;
+    }
+
+    // Time-stretch / pitch-shift mode via SoundTouchJS
+    const shifter = new PitchShifter(ctx, stem.buffer, 2048);
     shifter.pitchSemitones = this.semitones;
     shifter.tempo = this.tempo;
 
-    const dur = stem.buffer.duration;
     if (dur > 0 && startSec > 0) {
       const pct = Math.max(0, Math.min(99.9, (startSec / dur) * 100));
       shifter.percentagePlayed = pct;
@@ -211,6 +289,15 @@ class StemAudioPlayer {
   private stopSlot(slot: StemSlot): void {
     const stem = this.stems[slot];
     if (!stem) return;
+    if (stem.sourceNode) {
+      try {
+        stem.sourceNode.stop();
+        stem.sourceNode.disconnect();
+      } catch {
+        // Ignore already-stopped nodes
+      }
+      stem.sourceNode = null;
+    }
     if (stem.shifter) {
       try {
         stem.shifter.disconnect();

@@ -215,10 +215,15 @@ export function App() {
   const effectiveMuteStemBand = playbackMode === 'piano-only' ? true : mix.muteStemBand;
   const effectiveMuteSynthBand = playbackMode === 'piano-only' ? true : mix.muteBand;
 
+  // Effective transpose for audio:
+  // - In "Song + Piano" mode, keep the original song & piano audio in the song's actual key (visual-only transpose).
+  // - In "Piano Only" mode, transpose the piano sound along with the visuals (like songscription.ai).
+  const audioTranspose = playbackMode === 'piano-only' ? transpose : 0;
+
   // Sync stem player parameters in real time
   useEffect(() => {
-    stemPlayer.setTranspose(transpose);
-  }, [transpose]);
+    stemPlayer.setTranspose(audioTranspose);
+  }, [audioTranspose]);
 
   useEffect(() => {
     stemPlayer.setTempo(tempoScale);
@@ -236,6 +241,7 @@ export function App() {
   // Reset triggers & restore song's own attached audio buffer if available
   useEffect(() => {
     setIsPlaying(false);
+    audioEngine.stopAllVoices();
     stemPlayer.pause();
     stemPlayer.unloadAll();
     const attached = songAudioBuffersRef.current.get(activeSongId);
@@ -258,6 +264,7 @@ export function App() {
       const clamped = Math.max(0, Math.min(songRef.current.totalBeats, nextBeat));
       beatRef.current = clamped;
       setCurrentBeat(clamped);
+      audioEngine.stopAllVoices();
       firedNotesRef.current.clear();
       firedChordsRef.current.clear();
       lastMetroBeatRef.current = Math.floor(clamped) - 1;
@@ -282,13 +289,14 @@ export function App() {
         lastMetroBeatRef.current = Math.floor(startBeat) - 1;
         stemPlayer.play(beatsToSec(startBeat));
       } else {
+        audioEngine.stopAllVoices();
         stemPlayer.pause();
       }
       return next;
     });
   }, [beatsToSec]);
 
-  // Main 60fps playback scheduler
+  // Main 60fps playback scheduler (clock-locked to Web Audio stem when available)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
@@ -303,12 +311,16 @@ export function App() {
       const mode = playbackModeRef.current;
       const effectiveBpm = curSong.bpm * tempoScaleRef.current;
       const prevBeat = beatRef.current;
-      let nextBeat = prevBeat + (dtSec * effectiveBpm) / 60;
+      // Lock beat clock directly to the playing MP3 stem to prevent drift on mobile
+      let nextBeat = stemPlayer.hasAnyStem()
+        ? (stemPlayer.getCurrentTimeSec() * curSong.bpm) / 60
+        : prevBeat + (dtSec * effectiveBpm) / 60;
 
       // Loop handling
       const lp = loopRef.current;
       if (lp.enabled && lp.end > lp.start + 0.5 && nextBeat >= lp.end) {
         nextBeat = lp.start;
+        audioEngine.stopAllVoices();
         firedNotesRef.current.clear();
         firedChordsRef.current.clear();
         lastMetroBeatRef.current = Math.floor(nextBeat) - 1;
@@ -317,21 +329,27 @@ export function App() {
         beatRef.current = 0;
         setCurrentBeat(0);
         setIsPlaying(false);
+        audioEngine.stopAllVoices();
         stemPlayer.pause();
         return;
       }
 
-      // Schedule raw transcribed MIDI piano notes (always active in Piano Only, blendable in Song + Piano)
+      // Only transpose audio in Piano Only mode; keep Song + Piano in the original song key
+      const curAudioTranspose = mode === 'piano-only' ? transposeRef.current : 0;
+
+      // Schedule transcribed MIDI piano notes with real CC64 sustain pedal duration
       const secPerBeat = 60 / Math.max(1, effectiveBpm);
       for (const note of curSong.notes) {
-        if (note.startBeat >= prevBeat - 0.02 && note.startBeat < nextBeat && !firedNotesRef.current.has(note.id)) {
+        if (note.startBeat >= prevBeat - 0.5 && note.startBeat <= nextBeat && !firedNotesRef.current.has(note.id)) {
           firedNotesRef.current.add(note.id);
           const isMuted = note.hand === 'L' ? curMix.muteLH : curMix.muteRH;
-          const vol = (note.hand === 'L' ? curMix.pianoLH : curMix.pianoRH) * (mode === 'song-plus-piano' && stemPlayer.hasAnyStem() ? 0.55 : 1.0);
+          const vol =
+            (note.hand === 'L' ? curMix.pianoLH : curMix.pianoRH) *
+            (mode === 'song-plus-piano' && stemPlayer.hasAnyStem() ? 0.58 : 1.0);
           if (!isMuted && vol > 0.01) {
             audioEngine.playPianoNote(
-              note.pitch + transposeRef.current,
-              note.durationBeats * secPerBeat,
+              note.pitch + curAudioTranspose,
+              (note.sustainBeats ?? note.durationBeats) * secPerBeat,
               note.velocity,
               vol
             );
@@ -342,10 +360,10 @@ export function App() {
       // Schedule synth band pad chords (only when no real audio stem is attached & not Piano Only)
       if (mode === 'song-plus-piano' && !stemPlayer.hasAnyStem() && !curMix.muteBand && curMix.band > 0.01) {
         curSong.chords.forEach((chord, idx) => {
-          if (chord.startBeat >= prevBeat - 0.02 && chord.startBeat < nextBeat && !firedChordsRef.current.has(idx)) {
+          if (chord.startBeat >= prevBeat - 0.5 && chord.startBeat <= nextBeat && !firedChordsRef.current.has(idx)) {
             firedChordsRef.current.add(idx);
-            const rootPc = transposePc(chord.bassPc ?? chord.rootPc, transposeRef.current);
-            const pcs = getChordTonePcs(chord, transposeRef.current);
+            const rootPc = transposePc(chord.bassPc ?? chord.rootPc, curAudioTranspose);
+            const pcs = getChordTonePcs(chord, curAudioTranspose);
             audioEngine.playBandPad(36 + rootPc, pcs, chord.durationBeats * secPerBeat, curMix.band);
           }
         });
@@ -853,7 +871,17 @@ export function App() {
             <Plus size={14} />
           </button>
           {transpose !== 0 && (
-            <span className="semitone-tag">{transpose > 0 ? `+${transpose}` : transpose}</span>
+            <span
+              className="semitone-tag"
+              title={
+                playbackMode === 'song-plus-piano'
+                  ? 'Visual transpose only — song audio stays in original key'
+                  : 'Piano sound and visuals transposed'
+              }
+            >
+              {transpose > 0 ? `+${transpose}` : transpose}
+              {playbackMode === 'song-plus-piano' ? ' vis' : ''}
+            </span>
           )}
         </div>
 
@@ -1006,7 +1034,7 @@ export function App() {
             onToggleMute={() => setMix((m) => ({ ...m, muteStemPiano: !m.muteStemPiano }))}
           />
           <p className="mixer-note">
-            In <strong>Song + Piano</strong> mode, your original audio is pitch-shifted in real time ({transpose > 0 ? `+${transpose}` : transpose} st) without changing tempo so it stays locked to the falling notes and sheet music.
+            In <strong>Song + Piano</strong> mode, transpose changes only the visual keys, falling notes, and chords while keeping the song audio in its original key. Switch to <strong>Piano Only</strong> to hear the grand piano transposed too.
           </p>
         </aside>
       )}
