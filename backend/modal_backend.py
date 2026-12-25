@@ -219,8 +219,12 @@ def _run_transcription_pipeline(
 
 @app.function(
     image=image,
-    gpu="T4",
-    timeout=300,
+    # NOTE: Modal requires a payment method on file for T4 GPU functions.
+    # Running on CPU works on the card-less $1 free tier; swap back to
+    # gpu="T4" once a payment method is added in Modal Billing settings.
+    cpu=2.0,
+    memory=4096,
+    timeout=600,
     scaledown_window=60,
 )
 @modal.asgi_app()

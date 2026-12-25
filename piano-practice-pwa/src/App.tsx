@@ -61,6 +61,7 @@ const DEFAULT_MIX: StemMix = {
 };
 
 const BACKEND_URL_KEY = 'ivoryprep_backend_url_v1';
+const DEFAULT_BACKEND_URL = 'https://towntreasuregroceries--ivoryprep-transcriber-fastapi-app.us-east.modal.run';
 
 function parseYouTubeLink(raw: string): { kind: 'video' | 'playlist'; refId: string; normalizedUrl: string } | null {
   const trimmed = raw.trim();
@@ -144,9 +145,13 @@ export function App() {
   const [ytLoading, setYtLoading] = useState(false);
   const [backendUrl, setBackendUrl] = useState<string>(() => {
     try {
-      return localStorage.getItem(BACKEND_URL_KEY) ?? '';
+      const saved = (localStorage.getItem(BACKEND_URL_KEY) ?? '').trim();
+      if (!saved || saved.includes('colab.research.google.com') || saved.includes('github.com')) {
+        return DEFAULT_BACKEND_URL;
+      }
+      return saved;
     } catch {
-      return '';
+      return DEFAULT_BACKEND_URL;
     }
   });
 
@@ -1032,24 +1037,24 @@ export function App() {
                   <input
                     type="url"
                     className="backend-input"
-                    placeholder="https://xxxx.trycloudflare.com"
+                    placeholder={DEFAULT_BACKEND_URL}
                     value={backendUrl}
                     onChange={(e) => {
                       setBackendUrl(e.target.value);
                       if (ytError) setYtError(null);
                     }}
                   />
-                  {backendUrl && (
+                  {backendUrl !== DEFAULT_BACKEND_URL && (
                     <button
                       type="button"
                       className="copy-btn"
                       onClick={() => {
-                        setBackendUrl('');
+                        setBackendUrl(DEFAULT_BACKEND_URL);
                         setYtError(null);
-                        showToast('Cleared server URL.');
+                        showToast('Reset to permanent Modal server URL.');
                       }}
                     >
-                      Clear
+                      Reset
                     </button>
                   )}
                 </div>
