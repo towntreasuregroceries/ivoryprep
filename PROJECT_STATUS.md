@@ -1,51 +1,34 @@
 # IvoryPrep — Project Status & AI Handoff Guide
 
-> **Purpose:** Single source of truth so you can seamlessly resume this project in **any new AI conversation** (e.g., if you hit usage limits). Always keep this file updated and pushed to Git after every milestone.
+> **Purpose:** Single source of truth for resuming IvoryPrep in any future AI conversation. Always keep this updated and pushed to Git.
 
 **Last updated:** 2026-12-25  
+**Scope:** Personal solo piano practice app (no band sharing, no auth, 0 bob).  
 **GitHub repo:** `https://github.com/towntreasuregroceries/ivoryprep`  
-**Live GitHub Pages URL (once Pages finishes deploying):** `https://towntreasuregroceries.github.io/ivoryprep/`
+**Live app:** `https://towntreasuregroceries.github.io/ivoryprep/`  
+**1-tap Google Colab notebook:** `https://colab.research.google.com/github/towntreasuregroceries/ivoryprep/blob/main/IvoryPrep_0Bob_Pipeline.ipynb`
 
 ---
 
-## 1. What Is Built & Verified
+## Architecture (Honest, Accurate, 0 Bob)
 
-### A. Practice Player PWA (`piano-practice-pwa/`)
-Built with **React + TypeScript + Vite + `lucide-react` + `soundtouchjs`**.  
-Build check: `npx tsc --noEmit && npm run build` passes cleanly (763 ms; `dist/assets/index-BezPruWT.js` 88.75 kB gzipped).
+### 1. Accurate Neural Transcription (`IvoryPrep_0Bob_Pipeline.ipynb`, 16 cells)
+- Removed the fake/inaccurate browser FFT peak-picker heuristic (`audioTranscriber.ts`).
+- Runs **real deep-learning neural models** on a **free Google Colab T4 GPU**:
+  - **`transkun` (Transkun V2)** — ~95% onset F1 on solo piano.
+  - **`bytedance` (`piano_transcription_inference`)** — strong accuracy + sustain pedal & dynamics.
+- Clean phone-friendly Colab form (`# @param`):
+  - `YOUTUBE_URL` (single video or playlist) or `UPLOAD_LOCAL_FILE` checkbox
+  - `SONG_TYPE`: `solo_piano` (skips Demucs so attacks & pedal stay crisp) or `full_band` (runs `htdemucs_6s`)
+  - `MODEL`: `transkun` or `bytedance`
+  - `STEM_BITRATE`: `96k` / `128k` / `192k`
+  - Optional `SAVE_TO_GOOGLE_DRIVE`
+- Always outputs `<song>.json` (exact `SongData` schema), `<song>.mid`, and compressed `original.mp3` (plus `isolated_piano.mp3` & `band_minus_piano.mp3` when `full_band`).
+- Optional **Step 7 Live API Tunnel** (FastAPI + `yt-dlp` + `cloudflared` `trycloudflare.com` URL) for 1-click YouTube transcription directly from IvoryPrep while Colab is running.
 
-- **Two-Hand Grand Staff (`src/components/SheetMusicView.tsx`):** Warm ivory SVG engraving, treble/bass clefs, transposed key signature accidentals, barlines, chord symbols above bars, live playhead sweep, click-any-bar to seek.
-- **60fps Falling-Note Piano Roll (`src/components/PianoRollCanvas.tsx`):** Pixel-aligned with keyboard via `src/music/pianoLayout.ts`, LH (amber) / RH (teal), note labels, glowing hit line, **touch/mouse drag & non-passive mouse-wheel scroll-to-scrub**, auto-hiding hint pill.
-- **Interactive Digital Piano (`src/components/DigitalPiano.tsx`):** Mouse/touch playable, active RH/LH highlights, `Fit` / `49` / `61` / `88` key views.
-- **4-Layer Real-Time Transposition Engine (`src/music/theory.ts`):** `-6` to `+6` semitones (or direct key picker) with proper enharmonic spelling (e.g., C + 1 → D♭ major), updating MIDI/falling notes, keyboard, sheet music key signatures/accidentals, chord symbols/slash basses, and real audio stems simultaneously.
-- **Real `.mp3`/`.wav` Stem Playback (`src/music/stemAudioPlayer.ts`):** Loads `isolated_piano.mp3` + `band_minus_piano.mp3` with **real-time pitch-shift transpose without changing tempo** via `soundtouchjs` (`PitchShifter`), wired into `App.tsx` and the Stem Mixer (`stemPiano`, `stemBand`, `muteStemPiano`, `muteStemBand`).
-- **YouTube Link & Playlist Queue (in Setlist Drawer):** Paste any YouTube video or playlist URL (`watch?v=`, `youtu.be/`, `playlist?list=`, `shorts/`), validates and persists the queue in `localStorage`, with one-click **Copy for Colab** exporting `YOUTUBE_URLS = [...]` ready for Cell 2 of the Colab notebook.
-- **MIDI & Gig Pack Import (`src/music/midiParser.ts`):** Import `.mid` (with dynamic LH/RH hand splitter + chord inference) or `.json` Gig Packs matching `src/types/music.ts`.
-- **Web Audio Synth Engine (`src/music/audioEngine.ts`):** RH/LH piano, band pad/bass, metronome click.
-- **Demo Repertoire (`src/data/repertoire.ts`):** 3 playable two-hand arrangements (`Morning Grace`, `Autumn Leaves Groove`, `Sunday Keys Groove`).
-- **Shortcuts:** `Space` play/pause, `↑`/`↓` transpose, `←`/`→` bar step, `L` A-B loop.
-- **Standalone Offline Preview:** `ivoryprep.html` (291,952 bytes, refreshed from latest build).
-
-### B. 0-Bob Google Colab Pipeline (`IvoryPrep_0Bob_Pipeline.ipynb`)
-18 cells — JSON & Python AST validated across all code cells:
-- **Ingest:** Single YouTube link, full YouTube playlist, copied `YOUTUBE_URLS` list from the app, or local MP3/WAV/M4A upload (`yt-dlp` + `ffmpeg`).
-- **Stem Separation:** `htdemucs_6s` / `htdemucs` → compressed 128 kbps `isolated_piano.mp3` + `band_minus_piano.mp3`.
-- **Transcription:** Toggle `transkun` (Transkun V2) / `muscriptor` + dynamic LH/RH hand splitter + bar-level chord inference.
-- **One-Click ZIP Download:** Packages `<song>.json` (exact `SongData` schema), backup `.mid`, and `.mp3` stems, with optional Google Drive backup toggle.
-
-### C. CI/CD Deployment (`.github/workflows/deploy-pages.yml`)
-Automatically builds `piano-practice-pwa` and deploys `piano-practice-pwa/dist` to GitHub Pages on every push to `main`.
-
----
-
-## 2. Optional Next Features
-- [ ] **Click-to-edit notes** on the piano roll/sheet (delete wrong note or flip between LH/RH).
-- [ ] **Save edited songs** back to downloadable `.json` Gig Pack directly from the browser.
-- [ ] **Tauri (Windows) & Capacitor (Android/iOS)** wrappers once the PWA flow is finalized.
-- [ ] **Optional `MuScriptor` CLI hook** in `IvoryPrep_0Bob_Pipeline.ipynb` for full-band mixes.
-
----
-
-## 3. How to Resume in Any New Conversation
-Copy-paste this message into a new chat:
-> "Read `PROJECT_STATUS.md` in `towntreasuregroceries/ivoryprep` and continue from the next feature. Keep `PROJECT_STATUS.md` updated and pushed to Git after each milestone."
+### 2. Practice Player PWA (`piano-practice-pwa/`)
+- **`Piano Only` vs `Song + Piano`** toggle right in the top bar (Songscription.ai-style).
+- **Real `.mp3`/`.wav` stem playback** (`src/music/stemAudioPlayer.ts`) powered by **`soundtouchjs`** (`PitchShifter`) — real-time pitch-shift transpose (`-6` to `+6` st) without changing tempo.
+- Synced two-hand SVG grand staff (`SheetMusicView.tsx`), 60fps falling-note roll with drag/wheel scrub (`PianoRollCanvas.tsx`), interactive digital piano (`DigitalPiano.tsx`), 4-layer enharmonic transposition (`theory.ts`), MIDI parser (`midiParser.ts`), Web Audio synth (`audioEngine.ts`), and 3 demo arrangements (`repertoire.ts`).
+- **Setlist & Import drawer:** 1-tap **Open in Google Colab** button, `.json`/`.mid` import, direct `original.mp3` attach, and optional YouTube Link via Live Colab Backend.
+- Build verified: `npx tsc --noEmit && npm run build` passes cleanly (`dist/assets/index-BjxwzymO.js` 90.14 kB gzipped).

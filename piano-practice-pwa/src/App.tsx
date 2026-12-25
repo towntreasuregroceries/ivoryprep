@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  ExternalLink,
   FileAudio,
   Headphones,
   ListMusic,
@@ -28,7 +29,6 @@ import type { Hand, KeyboardRange, SongData, StemMix, ViewMode } from './types/m
 import { audioEngine } from './music/audioEngine';
 import { stemPlayer, type StemSlot } from './music/stemAudioPlayer';
 import { parseMidiFile } from './music/midiParser';
-import { transcribeAudioFileInBrowser, type TranscribeProgress } from './music/audioTranscriber';
 import {
   ALL_KEY_PCS,
   formatChordSymbol,
@@ -135,8 +135,8 @@ export function App() {
   });
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
-  // Real in-browser audio transcription progress
-  const [txProgress, setTxProgress] = useState<TranscribeProgress | null>(null);
+  // Live backend request progress
+  const [txStatus, setTxStatus] = useState<string | null>(null);
 
   // YouTube immediate transcription state
   const [ytInput, setYtInput] = useState('');
@@ -413,34 +413,6 @@ export function App() {
     );
   }, [song.chords, currentBeat]);
 
-  // Direct MP3 / WAV / M4A / OGG upload + IMMEDIATE in-browser transcription!
-  const handleUploadAndTranscribeAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      setIsPlaying(false);
-      stemPlayer.pause();
-      const ctx = audioEngine.ensureContext();
-      setTxProgress({ stage: 'Reading audio file…', pct: 5 });
-      const { song: txSong, audioBuffer } = await transcribeAudioFileInBrowser(
-        file,
-        ctx,
-        setTxProgress
-      );
-      songAudioBuffersRef.current.set(txSong.id, { buffer: audioBuffer, name: file.name });
-      setSongs((prev) => [txSong, ...prev]);
-      setActiveSongId(txSong.id);
-      setPlaybackMode('song-plus-piano');
-      setShowSetlist(false);
-      showToast(`Transcribed ${txSong.notes.length} notes from ${file.name}!`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not transcribe audio file.');
-    } finally {
-      window.setTimeout(() => setTxProgress(null), 500);
-    }
-  };
-
   const handleImportGigPackOrMidi = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -507,7 +479,7 @@ export function App() {
     }
 
     setYtLoading(true);
-    setTxProgress({ stage: 'Downloading & transcribing from YouTube…', pct: 25 });
+    setTxStatus('Downloading & running Transkun V2 / ByteDance on Colab…');
     try {
       const res = await fetch(`${apiBase}/transcribe`, {
         method: 'POST',
@@ -550,7 +522,7 @@ export function App() {
       setYtError(err instanceof Error ? err.message : 'Failed to reach Live Backend.');
     } finally {
       setYtLoading(false);
-      setTxProgress(null);
+      setTxStatus(null);
     }
   };
 
@@ -940,37 +912,52 @@ export function App() {
               </button>
             </div>
 
-            {/* 1. IMMEDIATE In-Browser MP3 / WAV / M4A Upload & Transcription */}
-            <label className="upload-hero-btn">
-              <FileAudio size={22} />
+            {/* 1. 1-Tap Accurate Neural Transcription (Transkun V2 / ByteDance on Free Colab GPU) */}
+            <a
+              className="upload-hero-btn"
+              href="https://colab.research.google.com/github/towntreasuregroceries/ivoryprep/blob/main/IvoryPrep_0Bob_Pipeline.ipynb"
+              target="_blank"
+              rel="noreferrer"
+              style={{ textDecoration: 'none' }}
+            >
+              <ExternalLink size={20} />
               <div>
-                <strong>Upload MP3 / WAV / M4A (Instant)</strong>
-                <span>Transcribes right in your browser & keeps the original song synced for transposition!</span>
+                <strong>Transcribe Accurately (Free Colab GPU)</strong>
+                <span>Opens Transkun V2 (~95% F1) &amp; ByteDance — outputs real .json, .mid &amp; original.mp3 (0 bob).</span>
               </div>
-              <input
-                type="file"
-                accept="audio/*,.mp3,.wav,.m4a,.ogg,.flac,.aac"
-                hidden
-                onChange={handleUploadAndTranscribeAudio}
-              />
-            </label>
+            </a>
 
-            {txProgress && (
+            {txStatus && (
               <div className="tx-progress-card">
                 <div className="tx-progress-top">
                   <Loader2 size={14} className="spin" />
-                  <span>{txProgress.stage}</span>
-                  <strong>{txProgress.pct}%</strong>
-                </div>
-                <div className="tx-bar">
-                  <div className="tx-bar-fill" style={{ width: `${txProgress.pct}%` }} />
+                  <span>{txStatus}</span>
                 </div>
               </div>
             )}
 
-            {/* 2. YouTube Link Immediate Transcribe (via Live Backend) */}
+            {/* 2. Import Accurate Song (.json / .mid) & Attach Original MP3 */}
+            <div className="drawer-section-title">Load Into Player</div>
+            <label className="import-dropzone">
+              <Upload size={16} />
+              <div>
+                <strong>1. Import Song (.json or .mid)</strong>
+                <span>From Colab ZIP or any accurate MIDI file</span>
+              </div>
+              <input type="file" accept=".json,.mid,.midi" hidden onChange={handleImportGigPackOrMidi} />
+            </label>
+            <label className="import-dropzone">
+              <FileAudio size={16} />
+              <div>
+                <strong>2. Attach original.mp3 (for Song + Piano)</strong>
+                <span>{stemNames.band ? `Attached: ${stemNames.band}` : 'Plays synced with transpose (-6 to +6 st)'}</span>
+              </div>
+              <input type="file" accept="audio/*,.mp3,.wav,.m4a" hidden onChange={(e) => handleLoadStem('band', e)} />
+            </label>
+
+            {/* 3. Optional YouTube Link via Live Colab Backend */}
             <div className="drawer-section-title">
-              <PlaySquare size={15} /> Transcribe YouTube Link
+              <PlaySquare size={15} /> YouTube Link
               <button
                 type="button"
                 className="cfg-toggle-btn"
@@ -1007,16 +994,21 @@ export function App() {
                   />
                 )}
                 <div className="yt-preview-actions">
-                  <a href={parsedYt.normalizedUrl} target="_blank" rel="noreferrer" className="copy-btn">
-                    Open on YouTube
-                  </a>
                   <button type="button" className="copy-btn" onClick={handleCopyForColab}>
-                    <Copy size={12} /> Copy for Colab
+                    <Copy size={12} /> Copy URL for Colab
                   </button>
+                  <a
+                    href="https://colab.research.google.com/github/towntreasuregroceries/ivoryprep/blob/main/IvoryPrep_0Bob_Pipeline.ipynb"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="copy-btn"
+                  >
+                    <ExternalLink size={12} /> Open Colab
+                  </a>
                 </div>
                 {!backendUrl && (
                   <p className="yt-hint-text">
-                    Browsers block direct YouTube downloads. To transcribe YouTube links in 1 click, paste your free Colab tunnel URL in <strong>Backend</strong> — or download the MP3 and drop it into <strong>Upload MP3 / WAV / M4A</strong> above for instant transcription.
+                    Tap <strong>Copy URL for Colab</strong> → <strong>Open Colab</strong>, paste it in Step 1, and hit Run on the free T4 GPU. Or leave Step 7 running and paste the <code>trycloudflare.com</code> URL into <strong>Backend</strong> for 1-click transcription right here.
                   </p>
                 )}
               </div>
@@ -1025,7 +1017,7 @@ export function App() {
             {showBackendCfg && (
               <div className="backend-cfg-box">
                 <label className="backend-label">
-                  Live Transcription Backend URL (0-bob Colab Tunnel)
+                  Live Transcription Backend URL (Colab Step 7)
                 </label>
                 <input
                   type="url"
@@ -1035,20 +1027,10 @@ export function App() {
                   onChange={(e) => setBackendUrl(e.target.value)}
                 />
                 <p className="yt-hint-text">
-                  Run the <strong>Live API Server</strong> cell at the bottom of <code>IvoryPrep_0Bob_Pipeline.ipynb</code> on free Google Colab and paste the printed <code>trycloudflare.com</code> URL here.
+                  Paste the <code>trycloudflare.com</code> URL printed by Step 7 of <code>IvoryPrep_0Bob_Pipeline.ipynb</code>.
                 </p>
               </div>
             )}
-
-            {/* 3. Import Gig Pack JSON / MIDI */}
-            <label className="import-dropzone">
-              <Upload size={16} />
-              <div>
-                <strong>Import Gig Pack (.json) or MIDI (.mid)</strong>
-                <span>Optional files from Colab or any DAW</span>
-              </div>
-              <input type="file" accept=".json,.mid,.midi" hidden onChange={handleImportGigPackOrMidi} />
-            </label>
 
             <div className="drawer-section-title">Songs</div>
             <div className="song-list">
