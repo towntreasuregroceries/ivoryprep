@@ -60,8 +60,19 @@ const DEFAULT_MIX: StemMix = {
   muteStemBand: false,
 };
 
-const BACKEND_URL_KEY = 'ivoryprep_backend_url_v1';
+const BACKEND_URL_KEY = 'ivoryprep_backend_url_v2';
 const DEFAULT_BACKEND_URL = 'https://towntreasuregroceries--ivoryprep-transcriber-fastapi-app.us-east.modal.run';
+
+function isWebpageUrl(url: string): boolean {
+  const low = url.toLowerCase();
+  return (
+    low.includes('colab.research.google.com') ||
+    low.includes('github.com') ||
+    low.includes('github.io') ||
+    low.includes('youtube.com') ||
+    low.includes('youtu.be')
+  );
+}
 
 function parseYouTubeLink(raw: string): { kind: 'video' | 'playlist'; refId: string; normalizedUrl: string } | null {
   const trimmed = raw.trim();
@@ -146,7 +157,7 @@ export function App() {
   const [backendUrl, setBackendUrl] = useState<string>(() => {
     try {
       const saved = (localStorage.getItem(BACKEND_URL_KEY) ?? '').trim();
-      if (!saved || saved.includes('colab.research.google.com') || saved.includes('github.com')) {
+      if (!saved || isWebpageUrl(saved)) {
         return DEFAULT_BACKEND_URL;
       }
       return saved;
@@ -466,7 +477,87 @@ export function App() {
     }
   };
 
-  // Immediate YouTube transcription via user's live Colab/server endpoint
+  // Helper to apply a transcription payload returned from Modal (/transcribe or /transcribe-file)
+  const applyTranscriptionPayload = async (
+    payload: {
+      song: SongData;
+      bandAudioBase64?: string;
+      pianoAudioBase64?: string;
+    },
+    sourceLabel: string
+  ) => {
+    const newSong: SongData = {
+      ...payload.song,
+      id: payload.song.id || `tx-${Date.now()}`,
+      source: 'gig-pack',
+    };
+
+    if (payload.bandAudioBase64) {
+      const ctx = audioEngine.ensureContext();
+      const bin = Uint8Array.from(atob(payload.bandAudioBase64), (c) => c.charCodeAt(0));
+      const audioBuf = await ctx.decodeAudioData(bin.buffer.slice(0));
+      songAudioBuffersRef.current.set(newSong.id, {
+        buffer: audioBuf,
+        name: `${newSong.title}.mp3`,
+      });
+    }
+
+    setSongs((prev) => [newSong, ...prev]);
+    setActiveSongId(newSong.id);
+    setPlaybackMode('song-plus-piano');
+    setShowSetlist(false);
+    showToast(`Transcribed ${newSong.notes.length} notes from ${sourceLabel}!`);
+  };
+
+  // Direct MP3 / WAV / M4A upload transcription via Modal /transcribe-file
+  const handleTranscribeAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const apiBase = backendUrl.trim().replace(/\/+$/, '');
+    if (!apiBase || isWebpageUrl(apiBase)) {
+      setShowBackendCfg(true);
+      setYtError('Invalid transcription server URL. Tap Reset in Backend settings.');
+      return;
+    }
+
+    setYtError(null);
+    setYtLoading(true);
+    setTxStatus(`Uploading & transcribing "${file.name}" with Transkun V2… (CPU may take 1–3 min)`);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      form.append('song_type', 'solo_piano');
+      const res = await fetch(`${apiBase}/transcribe-file`, {
+        method: 'POST',
+        body: form,
+      });
+      if (!res.ok) {
+        const contentType = res.headers.get('content-type') ?? '';
+        if (contentType.includes('application/json')) {
+          const errJson = (await res.json()) as { detail?: string; error?: string };
+          throw new Error(errJson.detail || errJson.error || `Server error (HTTP ${res.status}).`);
+        }
+        throw new Error(`Transcription server returned HTTP ${res.status}.`);
+      }
+      const payload = (await res.json()) as {
+        song: SongData;
+        bandAudioBase64?: string;
+        pianoAudioBase64?: string;
+      };
+      await applyTranscriptionPayload(payload, file.name);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to transcribe audio file.';
+      setYtError(msg);
+      showToast(msg);
+    } finally {
+      setYtLoading(false);
+      setTxStatus(null);
+    }
+  };
+
+  // Immediate YouTube transcription via Modal /transcribe
   const handleTranscribeYouTubeNow = async (e: React.FormEvent) => {
     e.preventDefault();
     const parsed = parseYouTubeLink(ytInput);
@@ -479,13 +570,13 @@ export function App() {
     const apiBase = backendUrl.trim().replace(/\/+$/, '');
     if (!apiBase) {
       setShowBackendCfg(true);
-      setYtError('No transcription server is connected yet. Tap Backend below to configure or clear a bad URL.');
+      setYtError('No transcription server is connected yet. Tap Backend below to configure or reset.');
       return;
     }
 
-    if (apiBase.includes('colab.research.google.com') || apiBase.includes('github.com')) {
+    if (isWebpageUrl(apiBase)) {
       setShowBackendCfg(true);
-      setYtError('That is a webpage link, not a live API server URL. A real GPU server URL (like Modal or trycloudflare.com) is required.');
+      setYtError('That is a webpage link, not a live API server URL. Tap Backend → Reset.');
       return;
     }
 
@@ -931,20 +1022,21 @@ export function App() {
               </button>
             </div>
 
-            {/* 1. 1-Tap Accurate Neural Transcription (Transkun V2 / ByteDance on Free Colab GPU) */}
-            <a
-              className="upload-hero-btn"
-              href="https://colab.research.google.com/github/towntreasuregroceries/ivoryprep/blob/main/IvoryPrep_0Bob_Pipeline.ipynb"
-              target="_blank"
-              rel="noreferrer"
-              style={{ textDecoration: 'none' }}
-            >
-              <ExternalLink size={20} />
+            {/* 1. Direct MP3 / WAV / M4A Transcription via Modal Transkun V2 */}
+            <label className="upload-hero-btn" style={{ cursor: ytLoading ? 'wait' : 'pointer' }}>
+              <FileAudio size={20} />
               <div>
-                <strong>Transcribe Accurately (Free Colab GPU)</strong>
-                <span>Opens Transkun V2 (~95% F1) &amp; ByteDance — outputs real .json, .mid &amp; original.mp3 (0 bob).</span>
+                <strong>{ytLoading ? 'Transcribing…' : 'Upload MP3 / Audio to Transcribe'}</strong>
+                <span>Runs Transkun V2 directly on your Modal server — returns notes + synced audio.</span>
               </div>
-            </a>
+              <input
+                type="file"
+                accept="audio/*,.mp3,.wav,.m4a,.ogg,.flac"
+                hidden
+                disabled={ytLoading}
+                onChange={handleTranscribeAudioFile}
+              />
+            </label>
 
             {txStatus && (
               <div className="tx-progress-card">
@@ -968,7 +1060,7 @@ export function App() {
             <label className="import-dropzone">
               <FileAudio size={16} />
               <div>
-                <strong>2. Attach original.mp3 (for Song + Piano)</strong>
+                <strong>2. Attach original.mp3 (backing only)</strong>
                 <span>{stemNames.band ? `Attached: ${stemNames.band}` : 'Plays synced with transpose (-6 to +6 st)'}</span>
               </div>
               <input type="file" accept="audio/*,.mp3,.wav,.m4a" hidden onChange={(e) => handleLoadStem('band', e)} />

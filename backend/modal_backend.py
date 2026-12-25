@@ -16,8 +16,6 @@ Deploy:
   modal deploy backend/modal_backend.py
 """
 
-from __future__ import annotations
-
 import base64
 import math
 import re
@@ -46,8 +44,8 @@ image = (
         "librosa>=0.10.2",
         "soundfile>=0.12.1",
         "demucs>=4.0.1",
-        "torch>=2.2.0",
-        "torchaudio>=2.2.0",
+        "torch>=2.2.0,<2.6.0",
+        "torchaudio>=2.2.0,<2.6.0",
     )
 )
 
@@ -247,7 +245,7 @@ def fastapi_app():
 
     @web_app.get("/health")
     def health():
-        return {"ok": True, "engine": "transkun-v2"}
+        return {"ok": True, "engine": "transkun-v2", "version": 2}
 
     @web_app.post("/transcribe")
     def transcribe_youtube(req: TranscribeRequest):
@@ -257,7 +255,7 @@ def fastapi_app():
         work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_yt_"))
         try:
             out_tpl = str(work_dir / "%(title).60s.%(ext)s")
-            subprocess.run(
+            dl = subprocess.run(
                 [
                     "yt-dlp",
                     "-x",
@@ -270,8 +268,23 @@ def fastapi_app():
                     out_tpl,
                     url,
                 ],
-                check=True,
+                capture_output=True,
+                text=True,
             )
+            if dl.returncode != 0:
+                err_txt = (dl.stderr or dl.stdout or "").lower()
+                if "sign in to confirm" in err_txt or "not a bot" in err_txt:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=(
+                            "YouTube blocked direct download from the cloud server (bot verification). "
+                            "Upload the MP3/WAV/M4A file directly in IvoryPrep instead."
+                        ),
+                    )
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"YouTube download failed (exit {dl.returncode}).",
+                )
             wavs = sorted(work_dir.glob("*.wav"))
             if not wavs:
                 raise HTTPException(
