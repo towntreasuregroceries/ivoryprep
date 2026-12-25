@@ -1,0 +1,78 @@
+export type Hand = 'L' | 'R';
+
+export type ViewMode = 'split' | 'sheet' | 'roll';
+
+export type KeyboardRange = 'fit' | '49' | '61' | '88';
+
+export interface NoteEvent {
+  id: string;
+  /** MIDI pitch number (0-127), Middle C = 60 */
+  pitch: number;
+  /** Start time in beats from start of song (0-indexed) */
+  startBeat: number;
+  /** Duration in beats */
+  durationBeats: number;
+  /** Velocity 0-127 */
+  velocity: number;
+  /** Assigned hand for visual color-coding & LH/RH muting */
+  hand: Hand;
+}
+
+export interface ChordEvent {
+  /** Start time in beats from start of song (0-indexed) */
+  startBeat: number;
+  /** Duration in beats */
+  durationBeats: number;
+  /** Root pitch class (0 = C, 1 = C#/Db, ..., 11 = B) */
+  rootPc: number;
+  /** Chord quality suffix, e.g. '', 'm', 'maj7', 'm7', '7', 'sus4', 'dim7', 'add9' */
+  quality: string;
+  /** Optional slash bass pitch class (0-11) */
+  bassPc?: number;
+}
+
+export interface SongStems {
+  /** Object URL or relative URL to isolated piano MP3/WAV stem */
+  pianoUrl?: string;
+  /** Original filename for display */
+  pianoName?: string;
+  /** Object URL or relative URL to band-minus-piano MP3/WAV backing track */
+  bandUrl?: string;
+  /** Original filename for display */
+  bandName?: string;
+}
+
+export interface SongData {
+  id: string;
+  title: string;
+  artist?: string;
+  bpm: number;
+  timeSignature: [number, number];
+  /** Original key tonic pitch class (0 = C .. 11 = B) */
+  keyPc: number;
+  /** Whether the original key is minor */
+  keyMinor?: boolean;
+  /** Total length in beats */
+  totalBeats: number;
+  notes: NoteEvent[];
+  chords: ChordEvent[];
+  /** Optional attached real audio stems */
+  stems?: SongStems;
+  /** Source metadata (demo, midi, gig-pack) */
+  source?: 'demo' | 'midi' | 'gig-pack';
+}
+
+export interface StemMix {
+  pianoRH: number;
+  pianoLH: number;
+  band: number;
+  metronome: number;
+  stemPiano: number;
+  stemBand: number;
+  muteRH: boolean;
+  muteLH: boolean;
+  muteBand: boolean;
+  muteMetronome: boolean;
+  muteStemPiano: boolean;
+  muteStemBand: boolean;
+}

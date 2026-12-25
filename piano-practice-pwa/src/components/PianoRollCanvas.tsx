@@ -1,0 +1,230 @@
+import React, { useEffect, useRef, useState } from 'react';
+import type { KeyLayout } from '../music/pianoLayout';
+import type { SongData } from '../types/music';
+import { keyPreferFlats, midiToNoteName, transposePc } from '../music/theory';
+
+interface PianoRollCanvasProps {
+  song: SongData;
+  currentBeat: number;
+  transposeSemitones: number;
+  keyLayouts: KeyLayout[];
+  muteLH: boolean;
+  muteRH: boolean;
+  onScrubBeat: (nextBeat: number) => void;
+}
+
+const VISIBLE_BEATS = 6.5;
+
+export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
+  song,
+  currentBeat,
+  transposeSemitones,
+  keyLayouts,
+  muteLH,
+  muteRH,
+  onScrubBeat,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dragStateRef = useRef<{ active: boolean; lastY: number; beat: number }>({
+    active: false,
+    lastY: 0,
+    beat: currentBeat,
+  });
+  const currentBeatRef = useRef(currentBeat);
+  currentBeatRef.current = currentBeat;
+
+  const [isDragging, setIsDragging] = useState(false);
+  const [showHint, setShowHint] = useState(true);
+
+  const layoutByMidi = useRef<Map<number, KeyLayout>>(new Map());
+  layoutByMidi.current = new Map(keyLayouts.map((k) => [k.midi, k]));
+
+  // Non-passive wheel listener for smooth beat-by-beat scrub without page jump
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      setShowHint(false);
+      // Scroll down = pull upcoming notes down toward keyboard (advance beat)
+      const deltaBeats = e.deltaY * 0.008;
+      const next = Math.max(0, Math.min(song.totalBeats, currentBeatRef.current + deltaBeats));
+      onScrubBeat(next);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [song.totalBeats, onScrubBeat]);
+
+  // Pointer drag scrub (touch + mouse)
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    setShowHint(false);
+    setIsDragging(true);
+    dragStateRef.current = {
+      active: true,
+      lastY: e.clientY,
+      beat: currentBeatRef.current,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragStateRef.current.active) return;
+    const dy = e.clientY - dragStateRef.current.lastY;
+    dragStateRef.current.lastY = e.clientY;
+    const height = Math.max(120, e.currentTarget.clientHeight);
+    // Pull down on roll (dy > 0) brings upcoming notes down (advances beat); drag up rewinds
+    const deltaBeats = (dy / height) * VISIBLE_BEATS;
+    const next = Math.max(0, Math.min(song.totalBeats, dragStateRef.current.beat + deltaBeats));
+    dragStateRef.current.beat = next;
+    onScrubBeat(next);
+  };
+
+  const handlePointerUp = () => {
+    dragStateRef.current.active = false;
+    setIsDragging(false);
+  };
+
+  // Render falling notes at 60fps
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const container = containerRef.current;
+    if (!canvas || !container) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = container.clientWidth;
+    const height = container.clientHeight;
+    if (width <= 0 || height <= 0) return;
+
+    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // Background gradient
+    const bg = ctx.createLinearGradient(0, 0, 0, height);
+    bg.addColorStop(0, '#141411');
+    bg.addColorStop(1, '#1d1c17');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, width, height);
+
+    const hitY = height - 8;
+    const pxPerBeat = (hitY - 12) / VISIBLE_BEATS;
+
+    // Vertical guide lines aligned with white keys
+    for (const k of keyLayouts) {
+      if (!k.isBlack) {
+        const x = k.x * width;
+        ctx.strokeStyle = k.midi % 12 === 0 ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.035)';
+        ctx.lineWidth = k.midi % 12 === 0 ? 1 : 0.7;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, height);
+        ctx.stroke();
+      }
+    }
+
+    // Horizontal beat & bar lines
+    const beatsPerBar = song.timeSignature[0];
+    const startBeatInt = Math.max(0, Math.floor(currentBeat));
+    const endBeatInt = Math.min(song.totalBeats, Math.ceil(currentBeat + VISIBLE_BEATS + 1));
+    for (let b = startBeatInt; b <= endBeatInt; b++) {
+      const y = hitY - (b - currentBeat) * pxPerBeat;
+      if (y < 0 || y > hitY) continue;
+      const isBar = b % beatsPerBar === 0;
+      ctx.strokeStyle = isBar ? 'rgba(247,242,231,0.22)' : 'rgba(247,242,231,0.06)';
+      ctx.lineWidth = isBar ? 1.2 : 0.7;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+      ctx.stroke();
+
+      if (isBar) {
+        ctx.fillStyle = 'rgba(247,242,231,0.42)';
+        ctx.font = '10px system-ui, sans-serif';
+        ctx.fillText(`${Math.floor(b / beatsPerBar) + 1}`, 8, y - 4);
+      }
+    }
+
+    const preferFlats = keyPreferFlats(transposePc(song.keyPc, transposeSemitones), song.keyMinor);
+
+    // Falling note blocks
+    for (const note of song.notes) {
+      const noteEnd = note.startBeat + note.durationBeats;
+      if (noteEnd < currentBeat - 0.1 || note.startBeat > currentBeat + VISIBLE_BEATS + 0.5) continue;
+
+      const midi = note.pitch + transposeSemitones;
+      const layout = layoutByMidi.current.get(midi);
+      if (!layout) continue;
+
+      const x = layout.x * width + 1;
+      const w = Math.max(6, layout.width * width - 2);
+      const bottomY = hitY - (note.startBeat - currentBeat) * pxPerBeat;
+      const topY = hitY - (noteEnd - currentBeat) * pxPerBeat;
+      const h = Math.max(8, bottomY - topY);
+
+      const isActive = currentBeat >= note.startBeat && currentBeat < noteEnd;
+      const isMuted = note.hand === 'L' ? muteLH : muteRH;
+
+      let fill = note.hand === 'R' ? '#14b8a6' : '#f59e0b';
+      if (isActive) fill = note.hand === 'R' ? '#5eead4' : '#fcd34d';
+      if (isMuted) fill = '#4b4840';
+
+      // Rounded rect
+      const r = Math.min(5, w / 3, h / 3);
+      ctx.fillStyle = fill;
+      ctx.beginPath();
+      ctx.roundRect(x, topY, w, h, r);
+      ctx.fill();
+
+      // Active highlight border
+      if (isActive && !isMuted) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = 'rgba(0,0,0,0.32)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // Note label inside taller bars
+      if (h >= 18 && w >= 16) {
+        ctx.fillStyle = isMuted ? 'rgba(255,255,255,0.45)' : '#11110e';
+        ctx.font = 'bold 10px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(midiToNoteName(midi, preferFlats).replace(/\d+$/, ''), x + w / 2, topY + h / 2);
+      }
+    }
+
+    // Glowing hit line at keyboard top
+    ctx.shadowColor = '#2dd4bf';
+    ctx.shadowBlur = 10;
+    ctx.fillStyle = '#2dd4bf';
+    ctx.fillRect(0, hitY, width, 3);
+    ctx.shadowBlur = 0;
+
+    ctx.restore();
+  }, [song, currentBeat, transposeSemitones, keyLayouts, muteLH, muteRH]);
+
+  return (
+    <div
+      ref={containerRef}
+      className={`roll-container ${isDragging ? 'dragging' : ''}`}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+    >
+      <canvas ref={canvasRef} className="roll-canvas" />
+      {showHint && <div className="roll-hint-pill">Drag or scroll roll to scrub</div>}
+    </div>
+  );
+};
