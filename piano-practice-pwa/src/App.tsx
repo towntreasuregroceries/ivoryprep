@@ -1,32 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Copy,
   FileAudio,
+  Headphones,
   ListMusic,
+  Loader2,
   Minus,
   Music2,
   Pause,
+  Piano,
   Play,
+  PlaySquare,
   Plus,
   Repeat,
   RotateCcw,
+  Settings2,
   SlidersHorizontal,
-  Trash2,
   Upload,
   Volume2,
   VolumeX,
   X,
-  PlaySquare,
 } from 'lucide-react';
 import { DEMO_REPERTOIRE } from './data/repertoire';
 import type { Hand, KeyboardRange, SongData, StemMix, ViewMode } from './types/music';
 import { audioEngine } from './music/audioEngine';
 import { stemPlayer, type StemSlot } from './music/stemAudioPlayer';
 import { parseMidiFile } from './music/midiParser';
+import { transcribeAudioFileInBrowser, type TranscribeProgress } from './music/audioTranscriber';
 import {
   ALL_KEY_PCS,
   formatChordSymbol,
@@ -40,6 +42,8 @@ import { buildKeyLayouts, resolveKeyboardBounds } from './music/pianoLayout';
 import { SheetMusicView } from './components/SheetMusicView';
 import { PianoRollCanvas } from './components/PianoRollCanvas';
 import { DigitalPiano } from './components/DigitalPiano';
+
+type PlaybackMode = 'piano-only' | 'song-plus-piano';
 
 const DEFAULT_MIX: StemMix = {
   pianoRH: 0.9,
@@ -56,15 +60,7 @@ const DEFAULT_MIX: StemMix = {
   muteStemBand: false,
 };
 
-interface QueuedYouTubeItem {
-  id: string;
-  url: string;
-  kind: 'video' | 'playlist';
-  refId: string;
-  addedAt: string;
-}
-
-const YT_QUEUE_KEY = 'ivoryprep_yt_queue_v1';
+const BACKEND_URL_KEY = 'ivoryprep_backend_url_v1';
 
 function parseYouTubeLink(raw: string): { kind: 'video' | 'playlist'; refId: string; normalizedUrl: string } | null {
   const trimmed = raw.trim();
@@ -122,6 +118,7 @@ export function App() {
   const [tempoScale, setTempoScale] = useState(1.0);
   const [transpose, setTranspose] = useState(0);
   const [viewMode, setViewMode] = useState<ViewMode>('split');
+  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('song-plus-piano');
   const [keyboardRange, setKeyboardRange] = useState<KeyboardRange>('fit');
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [loopStartBeat, setLoopStartBeat] = useState(0);
@@ -130,37 +127,47 @@ export function App() {
 
   const [showMixer, setShowMixer] = useState(false);
   const [showSetlist, setShowSetlist] = useState(false);
+  const [showBackendCfg, setShowBackendCfg] = useState(false);
+
   const [stemNames, setStemNames] = useState<{ piano: string | null; band: string | null }>({
     piano: null,
     band: null,
   });
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
-  // YouTube queue state (persisted locally for 0-bob Colab batch workflow)
+  // Real in-browser audio transcription progress
+  const [txProgress, setTxProgress] = useState<TranscribeProgress | null>(null);
+
+  // YouTube immediate transcription state
   const [ytInput, setYtInput] = useState('');
   const [ytError, setYtError] = useState<string | null>(null);
-  const [ytQueue, setYtQueue] = useState<QueuedYouTubeItem[]>(() => {
+  const [ytLoading, setYtLoading] = useState(false);
+  const [backendUrl, setBackendUrl] = useState<string>(() => {
     try {
-      const saved = localStorage.getItem(YT_QUEUE_KEY);
-      return saved ? (JSON.parse(saved) as QueuedYouTubeItem[]) : [];
+      return localStorage.getItem(BACKEND_URL_KEY) ?? '';
     } catch {
-      return [];
+      return '';
     }
   });
 
   useEffect(() => {
     try {
-      localStorage.setItem(YT_QUEUE_KEY, JSON.stringify(ytQueue));
+      localStorage.setItem(BACKEND_URL_KEY, backendUrl.trim());
     } catch {
-      // Ignore storage quota errors
+      // Ignore storage error
     }
-  }, [ytQueue]);
+  }, [backendUrl]);
+
+  const parsedYt = useMemo(() => parseYouTubeLink(ytInput), [ytInput]);
+
+  // Keep decoded AudioBuffers attached per song ID so switching songs preserves stems
+  const songAudioBuffersRef = useRef<Map<string, { buffer: AudioBuffer; name: string }>>(new Map());
 
   const showToast = useCallback((msg: string) => {
     setStatusToast(msg);
     window.setTimeout(() => {
       setStatusToast((prev) => (prev === msg ? null : prev));
-    }, 2800);
+    }, 3400);
   }, []);
 
   // Refs for smooth 60fps animation loop
@@ -170,6 +177,8 @@ export function App() {
   isPlayingRef.current = isPlaying;
   const mixRef = useRef(mix);
   mixRef.current = mix;
+  const playbackModeRef = useRef(playbackMode);
+  playbackModeRef.current = playbackMode;
   const transposeRef = useRef(transpose);
   transposeRef.current = transpose;
   const tempoScaleRef = useRef(tempoScale);
@@ -185,7 +194,12 @@ export function App() {
 
   const beatsToSec = useCallback((beat: number, bpm = songRef.current.bpm) => (beat / bpm) * 60, []);
 
-  // Keep stem player parameters synced in real time
+  // Effective mute state driven by Songscription-style PlaybackMode
+  const effectiveMuteStemPiano = playbackMode === 'piano-only' ? true : mix.muteStemPiano;
+  const effectiveMuteStemBand = playbackMode === 'piano-only' ? true : mix.muteStemBand;
+  const effectiveMuteSynthBand = playbackMode === 'piano-only' ? true : mix.muteBand;
+
+  // Sync stem player parameters in real time
   useEffect(() => {
     stemPlayer.setTranspose(transpose);
   }, [transpose]);
@@ -195,15 +209,26 @@ export function App() {
   }, [tempoScale]);
 
   useEffect(() => {
-    stemPlayer.setMix(mix.stemPiano, mix.stemBand, mix.muteStemPiano, mix.muteStemBand);
-  }, [mix.stemPiano, mix.stemBand, mix.muteStemPiano, mix.muteStemBand]);
+    stemPlayer.setMix(
+      mix.stemPiano,
+      mix.stemBand,
+      effectiveMuteStemPiano,
+      effectiveMuteStemBand
+    );
+  }, [mix.stemPiano, mix.stemBand, effectiveMuteStemPiano, effectiveMuteStemBand]);
 
-  // Reset triggers & stop stems when song changes
+  // Reset triggers & restore song's own attached audio buffer if available
   useEffect(() => {
     setIsPlaying(false);
     stemPlayer.pause();
     stemPlayer.unloadAll();
-    setStemNames({ piano: null, band: null });
+    const attached = songAudioBuffersRef.current.get(activeSongId);
+    if (attached) {
+      stemPlayer.loadStemBuffer('band', attached.buffer, attached.name);
+      setStemNames({ piano: null, band: attached.name });
+    } else {
+      setStemNames({ piano: null, band: null });
+    }
     setCurrentBeat(0);
     setLoopStartBeat(0);
     setLoopEndBeat(Math.min(song.totalBeats, song.timeSignature[0] * 2));
@@ -259,6 +284,7 @@ export function App() {
 
       const curSong = songRef.current;
       const curMix = mixRef.current;
+      const mode = playbackModeRef.current;
       const effectiveBpm = curSong.bpm * tempoScaleRef.current;
       const prevBeat = beatRef.current;
       let nextBeat = prevBeat + (dtSec * effectiveBpm) / 60;
@@ -279,13 +305,13 @@ export function App() {
         return;
       }
 
-      // Schedule MIDI synth notes crossing [prevBeat, nextBeat)
+      // Schedule raw transcribed MIDI piano notes (always active in Piano Only, blendable in Song + Piano)
       const secPerBeat = 60 / Math.max(1, effectiveBpm);
       for (const note of curSong.notes) {
         if (note.startBeat >= prevBeat - 0.02 && note.startBeat < nextBeat && !firedNotesRef.current.has(note.id)) {
           firedNotesRef.current.add(note.id);
           const isMuted = note.hand === 'L' ? curMix.muteLH : curMix.muteRH;
-          const vol = note.hand === 'L' ? curMix.pianoLH : curMix.pianoRH;
+          const vol = (note.hand === 'L' ? curMix.pianoLH : curMix.pianoRH) * (mode === 'song-plus-piano' && stemPlayer.hasAnyStem() ? 0.55 : 1.0);
           if (!isMuted && vol > 0.01) {
             audioEngine.playPianoNote(
               note.pitch + transposeRef.current,
@@ -297,8 +323,8 @@ export function App() {
         }
       }
 
-      // Schedule synth band pad chords
-      if (!curMix.muteBand && curMix.band > 0.01) {
+      // Schedule synth band pad chords (only when no real audio stem is attached & not Piano Only)
+      if (mode === 'song-plus-piano' && !stemPlayer.hasAnyStem() && !curMix.muteBand && curMix.band > 0.01) {
         curSong.chords.forEach((chord, idx) => {
           if (chord.startBeat >= prevBeat - 0.02 && chord.startBeat < nextBeat && !firedChordsRef.current.has(idx)) {
             firedChordsRef.current.add(idx);
@@ -328,7 +354,7 @@ export function App() {
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying, beatsToSec]);
 
-  // Keyboard shortcuts: Space, ↑/↓ transpose, ←/→ bar step, L loop
+  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -387,6 +413,34 @@ export function App() {
     );
   }, [song.chords, currentBeat]);
 
+  // Direct MP3 / WAV / M4A / OGG upload + IMMEDIATE in-browser transcription!
+  const handleUploadAndTranscribeAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      setIsPlaying(false);
+      stemPlayer.pause();
+      const ctx = audioEngine.ensureContext();
+      setTxProgress({ stage: 'Reading audio file…', pct: 5 });
+      const { song: txSong, audioBuffer } = await transcribeAudioFileInBrowser(
+        file,
+        ctx,
+        setTxProgress
+      );
+      songAudioBuffersRef.current.set(txSong.id, { buffer: audioBuffer, name: file.name });
+      setSongs((prev) => [txSong, ...prev]);
+      setActiveSongId(txSong.id);
+      setPlaybackMode('song-plus-piano');
+      setShowSetlist(false);
+      showToast(`Transcribed ${txSong.notes.length} notes from ${file.name}!`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not transcribe audio file.');
+    } finally {
+      window.setTimeout(() => setTxProgress(null), 500);
+    }
+  };
+
   const handleImportGigPackOrMidi = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -410,7 +464,7 @@ export function App() {
         setShowSetlist(false);
         showToast(`Loaded Gig Pack: ${imported.title}`);
       } else {
-        throw new Error('Unsupported file type. Upload a .json Gig Pack or .mid file.');
+        throw new Error('Upload a .json Gig Pack or .mid file here.');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to import file.');
@@ -424,17 +478,19 @@ export function App() {
     try {
       const info = await stemPlayer.loadStemFile(slot, file);
       setStemNames((prev) => ({ ...prev, [slot]: info.name }));
+      setPlaybackMode('song-plus-piano');
       showToast(
         slot === 'piano'
-          ? `Piano stem ready: ${info.name}`
-          : `Band stem ready: ${info.name}`
+          ? `Piano stem loaded: ${info.name}`
+          : `Original song stem loaded: ${info.name}`
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to decode audio stem.');
     }
   };
 
-  const handleAddYouTubeLink = (e: React.FormEvent) => {
+  // Immediate YouTube transcription via user's live Colab/server endpoint
+  const handleTranscribeYouTubeNow = async (e: React.FormEvent) => {
     e.preventDefault();
     const parsed = parseYouTubeLink(ytInput);
     if (!parsed) {
@@ -442,30 +498,69 @@ export function App() {
       return;
     }
     setYtError(null);
-    if (ytQueue.some((q) => q.url === parsed.normalizedUrl)) {
-      showToast('Already in your Colab queue.');
+
+    const apiBase = backendUrl.trim().replace(/\/+$/, '');
+    if (!apiBase) {
+      setShowBackendCfg(true);
+      showToast('Connect your free Colab Live Backend URL (or upload the MP3 above).');
       return;
     }
-    const item: QueuedYouTubeItem = {
-      id: `yt-${Date.now()}`,
-      url: parsed.normalizedUrl,
-      kind: parsed.kind,
-      refId: parsed.refId,
-      addedAt: new Date().toISOString(),
-    };
-    setYtQueue((prev) => [item, ...prev]);
-    setYtInput('');
-    showToast(`Queued YouTube ${parsed.kind} for Colab.`);
+
+    setYtLoading(true);
+    setTxProgress({ stage: 'Downloading & transcribing from YouTube…', pct: 25 });
+    try {
+      const res = await fetch(`${apiBase}/transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: parsed.normalizedUrl }),
+      });
+      if (!res.ok) {
+        const msg = await res.text();
+        throw new Error(msg || `Backend returned HTTP ${res.status}`);
+      }
+      const payload = (await res.json()) as {
+        song: SongData;
+        bandAudioBase64?: string;
+        pianoAudioBase64?: string;
+      };
+      const newSong: SongData = {
+        ...payload.song,
+        id: payload.song.id || `yt-${Date.now()}`,
+        source: 'gig-pack',
+      };
+
+      // Attach returned original song audio for synced pitch-shifted playback
+      if (payload.bandAudioBase64) {
+        const ctx = audioEngine.ensureContext();
+        const bin = Uint8Array.from(atob(payload.bandAudioBase64), (c) => c.charCodeAt(0));
+        const audioBuf = await ctx.decodeAudioData(bin.buffer.slice(0));
+        songAudioBuffersRef.current.set(newSong.id, {
+          buffer: audioBuf,
+          name: `${newSong.title}.mp3`,
+        });
+      }
+
+      setSongs((prev) => [newSong, ...prev]);
+      setActiveSongId(newSong.id);
+      setPlaybackMode('song-plus-piano');
+      setShowSetlist(false);
+      setYtInput('');
+      showToast(`Transcribed ${newSong.notes.length} notes from YouTube!`);
+    } catch (err) {
+      setYtError(err instanceof Error ? err.message : 'Failed to reach Live Backend.');
+    } finally {
+      setYtLoading(false);
+      setTxProgress(null);
+    }
   };
 
-  const handleCopyYouTubeQueue = async () => {
-    const lines = ytQueue.map((item) => `    "${item.url}",`).join('\n');
-    const snippet = `YOUTUBE_URLS = [\n${lines}\n]`;
+  const handleCopyForColab = async () => {
+    if (!parsedYt) return;
     try {
-      await navigator.clipboard.writeText(snippet);
-      showToast('Copied YOUTUBE_URLS list for Colab Cell 2!');
+      await navigator.clipboard.writeText(`YOUTUBE_URLS = ["${parsedYt.normalizedUrl}"]`);
+      showToast('Copied YOUTUBE_URLS for Colab!');
     } catch {
-      showToast('Could not access clipboard — copy manually.');
+      showToast('Copy failed — copy the link manually.');
     }
   };
 
@@ -480,9 +575,9 @@ export function App() {
         <div className="brand-group">
           <button
             type="button"
-            className="icon-btn"
+            className="icon-btn highlight-btn"
             onClick={() => setShowSetlist(true)}
-            title="Setlist, MIDI/Gig Pack Import & YouTube Queue"
+            title="Upload MP3/WAV, Paste YouTube Link, or Switch Songs"
           >
             <ListMusic size={18} />
           </button>
@@ -492,6 +587,26 @@ export function App() {
             </span>
             <span className="song-title">{song.title}</span>
           </div>
+        </div>
+
+        {/* Songscription.ai-style Playback Mode Switch */}
+        <div className="playback-mode-toggle" role="group" aria-label="Playback Mode">
+          <button
+            type="button"
+            className={`mode-btn ${playbackMode === 'piano-only' ? 'active' : ''}`}
+            onClick={() => setPlaybackMode('piano-only')}
+            title="Hear only the raw transcribed piano notes"
+          >
+            <Piano size={13} /> Piano Only
+          </button>
+          <button
+            type="button"
+            className={`mode-btn ${playbackMode === 'song-plus-piano' ? 'active' : ''}`}
+            onClick={() => setPlaybackMode('song-plus-piano')}
+            title="Play transcribed piano together with the original song (auto-transposed!)"
+          >
+            <Headphones size={13} /> Song + Piano
+          </button>
         </div>
 
         {/* Live Chord Readout */}
@@ -690,17 +805,13 @@ export function App() {
                 type="button"
                 className="mini-btn"
                 onClick={() => setLoopStartBeat(Math.floor(currentBeat))}
-                title="Set A to current beat"
               >
                 Set A
               </button>
               <button
                 type="button"
                 className="mini-btn"
-                onClick={() =>
-                  setLoopEndBeat(Math.max(loopStartBeat + 1, Math.ceil(currentBeat)))
-                }
-                title="Set B to current beat"
+                onClick={() => setLoopEndBeat(Math.max(loopStartBeat + 1, Math.ceil(currentBeat)))}
               >
                 Set B
               </button>
@@ -731,7 +842,25 @@ export function App() {
             </button>
           </div>
 
-          <div className="mixer-section-title">MIDI Synth Voices</div>
+          <div className="mixer-section-title">Playback Mode</div>
+          <div className="playback-mode-toggle full-w">
+            <button
+              type="button"
+              className={`mode-btn ${playbackMode === 'piano-only' ? 'active' : ''}`}
+              onClick={() => setPlaybackMode('piano-only')}
+            >
+              <Piano size={13} /> Piano Only
+            </button>
+            <button
+              type="button"
+              className={`mode-btn ${playbackMode === 'song-plus-piano' ? 'active' : ''}`}
+              onClick={() => setPlaybackMode('song-plus-piano')}
+            >
+              <Headphones size={13} /> Song + Piano
+            </button>
+          </div>
+
+          <div className="mixer-section-title">Transcribed Piano Voices</div>
           <MixerRow
             label="Piano RH (Teal)"
             color="#14b8a6"
@@ -749,10 +878,10 @@ export function App() {
             onToggleMute={() => setMix((m) => ({ ...m, muteLH: !m.muteLH }))}
           />
           <MixerRow
-            label="Band Pad / Bass"
+            label="Synth Band Backing"
             color="#818cf8"
             value={mix.band}
-            muted={mix.muteBand}
+            muted={effectiveMuteSynthBand}
             onChange={(v) => setMix((m) => ({ ...m, band: v }))}
             onToggleMute={() => setMix((m) => ({ ...m, muteBand: !m.muteBand }))}
           />
@@ -765,65 +894,94 @@ export function App() {
             onToggleMute={() => setMix((m) => ({ ...m, muteMetronome: !m.muteMetronome }))}
           />
 
-          <div className="mixer-section-title">Real Audio Stems (Pitch-Shift Transpose)</div>
+          <div className="mixer-section-title">Original Song / Stems (Pitch-Shifted)</div>
           <div className="stem-upload-row">
             <label className="upload-chip">
               <FileAudio size={14} />
-              {stemNames.piano ? stemNames.piano : 'Load isolated_piano.mp3'}
-              <input type="file" accept="audio/*" hidden onChange={(e) => handleLoadStem('piano', e)} />
+              {stemNames.band ? stemNames.band : 'Attach Original MP3 / Band Stem'}
+              <input type="file" accept="audio/*" hidden onChange={(e) => handleLoadStem('band', e)} />
             </label>
             <label className="upload-chip">
               <FileAudio size={14} />
-              {stemNames.band ? stemNames.band : 'Load band_minus_piano.mp3'}
-              <input type="file" accept="audio/*" hidden onChange={(e) => handleLoadStem('band', e)} />
+              {stemNames.piano ? stemNames.piano : 'Attach isolated_piano.mp3'}
+              <input type="file" accept="audio/*" hidden onChange={(e) => handleLoadStem('piano', e)} />
             </label>
           </div>
           <MixerRow
-            label="Stem: Isolated Piano"
-            color="#2dd4bf"
-            value={mix.stemPiano}
-            muted={mix.muteStemPiano}
-            onChange={(v) => setMix((m) => ({ ...m, stemPiano: v }))}
-            onToggleMute={() => setMix((m) => ({ ...m, muteStemPiano: !m.muteStemPiano }))}
-          />
-          <MixerRow
-            label="Stem: Band Backing"
+            label="Original Song / Band Stem"
             color="#a78bfa"
             value={mix.stemBand}
-            muted={mix.muteStemBand}
+            muted={effectiveMuteStemBand}
             onChange={(v) => setMix((m) => ({ ...m, stemBand: v }))}
             onToggleMute={() => setMix((m) => ({ ...m, muteStemBand: !m.muteStemBand }))}
           />
+          <MixerRow
+            label="Isolated Piano Stem"
+            color="#2dd4bf"
+            value={mix.stemPiano}
+            muted={effectiveMuteStemPiano}
+            onChange={(v) => setMix((m) => ({ ...m, stemPiano: v }))}
+            onToggleMute={() => setMix((m) => ({ ...m, muteStemPiano: !m.muteStemPiano }))}
+          />
           <p className="mixer-note">
-            Real `.mp3`/`.wav` stems are transposed in real time using SoundTouchJS without changing tempo ({transpose > 0 ? `+${transpose}` : transpose} st).
+            In <strong>Song + Piano</strong> mode, your original audio is pitch-shifted in real time ({transpose > 0 ? `+${transpose}` : transpose} st) without changing tempo so it stays locked to the falling notes and sheet music.
           </p>
         </aside>
       )}
 
-      {/* Setlist + Gig Pack Import + YouTube Link Queue Drawer */}
+      {/* Setlist + Upload Audio Transcribe + YouTube Drawer */}
       {showSetlist && (
         <div className="drawer-backdrop" onClick={() => setShowSetlist(false)}>
           <aside className="setlist-drawer" onClick={(e) => e.stopPropagation()}>
             <div className="panel-head">
-              <span>Setlist & Import</span>
+              <span>Transcribe & Setlist</span>
               <button type="button" className="icon-btn" onClick={() => setShowSetlist(false)}>
                 <X size={18} />
               </button>
             </div>
 
-            <label className="import-dropzone">
-              <Upload size={18} />
+            {/* 1. IMMEDIATE In-Browser MP3 / WAV / M4A Upload & Transcription */}
+            <label className="upload-hero-btn">
+              <FileAudio size={22} />
               <div>
-                <strong>Import Gig Pack (.json) or MIDI (.mid)</strong>
-                <span>Drop files exported from IvoryPrep_0Bob_Pipeline.ipynb</span>
+                <strong>Upload MP3 / WAV / M4A (Instant)</strong>
+                <span>Transcribes right in your browser & keeps the original song synced for transposition!</span>
               </div>
-              <input type="file" accept=".json,.mid,.midi" hidden onChange={handleImportGigPackOrMidi} />
+              <input
+                type="file"
+                accept="audio/*,.mp3,.wav,.m4a,.ogg,.flac,.aac"
+                hidden
+                onChange={handleUploadAndTranscribeAudio}
+              />
             </label>
 
+            {txProgress && (
+              <div className="tx-progress-card">
+                <div className="tx-progress-top">
+                  <Loader2 size={14} className="spin" />
+                  <span>{txProgress.stage}</span>
+                  <strong>{txProgress.pct}%</strong>
+                </div>
+                <div className="tx-bar">
+                  <div className="tx-bar-fill" style={{ width: `${txProgress.pct}%` }} />
+                </div>
+              </div>
+            )}
+
+            {/* 2. YouTube Link Immediate Transcribe (via Live Backend) */}
             <div className="drawer-section-title">
-              <PlaySquare size={15} /> Add YouTube Video or Playlist (0-Bob Queue)
+              <PlaySquare size={15} /> Transcribe YouTube Link
+              <button
+                type="button"
+                className="cfg-toggle-btn"
+                onClick={() => setShowBackendCfg((v) => !v)}
+                title="Configure Live Colab Backend URL"
+              >
+                <Settings2 size={12} /> {backendUrl ? 'Connected' : 'Backend'}
+              </button>
             </div>
-            <form className="yt-form" onSubmit={handleAddYouTubeLink}>
+
+            <form className="yt-form" onSubmit={handleTranscribeYouTubeNow}>
               <input
                 type="url"
                 placeholder="https://youtube.com/watch?v=... or playlist URL"
@@ -833,40 +991,64 @@ export function App() {
                   if (ytError) setYtError(null);
                 }}
               />
-              <button type="submit" className="yt-add-btn">
-                Queue
+              <button type="submit" className="yt-add-btn" disabled={ytLoading}>
+                {ytLoading ? <Loader2 size={14} className="spin" /> : 'Transcribe'}
               </button>
             </form>
             {ytError && <div className="yt-error">{ytError}</div>}
 
-            {ytQueue.length > 0 && (
-              <div className="yt-queue-box">
-                <div className="yt-queue-head">
-                  <span>{ytQueue.length} queued for Google Colab</span>
-                  <button type="button" className="copy-btn" onClick={handleCopyYouTubeQueue}>
+            {parsedYt && (
+              <div className="yt-preview-card">
+                {parsedYt.kind === 'video' && (
+                  <img
+                    className="yt-thumb"
+                    src={`https://i.ytimg.com/vi/${parsedYt.refId}/mqdefault.jpg`}
+                    alt="YouTube video preview"
+                  />
+                )}
+                <div className="yt-preview-actions">
+                  <a href={parsedYt.normalizedUrl} target="_blank" rel="noreferrer" className="copy-btn">
+                    Open on YouTube
+                  </a>
+                  <button type="button" className="copy-btn" onClick={handleCopyForColab}>
                     <Copy size={12} /> Copy for Colab
                   </button>
                 </div>
-                <ul className="yt-queue-list">
-                  {ytQueue.map((item) => (
-                    <li key={item.id} className="yt-queue-item">
-                      <span className="yt-badge">{item.kind === 'playlist' ? 'LIST' : 'VID'}</span>
-                      <a href={item.url} target="_blank" rel="noreferrer" className="yt-link">
-                        {item.url}
-                      </a>
-                      <button
-                        type="button"
-                        className="icon-btn tiny"
-                        onClick={() => setYtQueue((prev) => prev.filter((x) => x.id !== item.id))}
-                        title="Remove"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                {!backendUrl && (
+                  <p className="yt-hint-text">
+                    Browsers block direct YouTube downloads. To transcribe YouTube links in 1 click, paste your free Colab tunnel URL in <strong>Backend</strong> — or download the MP3 and drop it into <strong>Upload MP3 / WAV / M4A</strong> above for instant transcription.
+                  </p>
+                )}
               </div>
             )}
+
+            {showBackendCfg && (
+              <div className="backend-cfg-box">
+                <label className="backend-label">
+                  Live Transcription Backend URL (0-bob Colab Tunnel)
+                </label>
+                <input
+                  type="url"
+                  className="backend-input"
+                  placeholder="https://xxxx.trycloudflare.com"
+                  value={backendUrl}
+                  onChange={(e) => setBackendUrl(e.target.value)}
+                />
+                <p className="yt-hint-text">
+                  Run the <strong>Live API Server</strong> cell at the bottom of <code>IvoryPrep_0Bob_Pipeline.ipynb</code> on free Google Colab and paste the printed <code>trycloudflare.com</code> URL here.
+                </p>
+              </div>
+            )}
+
+            {/* 3. Import Gig Pack JSON / MIDI */}
+            <label className="import-dropzone">
+              <Upload size={16} />
+              <div>
+                <strong>Import Gig Pack (.json) or MIDI (.mid)</strong>
+                <span>Optional files from Colab or any DAW</span>
+              </div>
+              <input type="file" accept=".json,.mid,.midi" hidden onChange={handleImportGigPackOrMidi} />
+            </label>
 
             <div className="drawer-section-title">Songs</div>
             <div className="song-list">
@@ -883,6 +1065,7 @@ export function App() {
                   <div className="song-card-title">{s.title}</div>
                   <div className="song-card-meta">
                     {formatKeyName(s.keyPc, s.keyMinor)} · {s.bpm} BPM · {s.notes.length} notes
+                    {songAudioBuffersRef.current.has(s.id) ? ' · 🎧 Audio synced' : ''}
                   </div>
                 </button>
               ))}
@@ -891,14 +1074,7 @@ export function App() {
         </div>
       )}
 
-      {/* Quick transpose floating hint on touch/small screens */}
       {statusToast && <div className="toast">{statusToast}</div>}
-
-      {/* Accessibility live helper */}
-      <span className="sr-only">
-        <ChevronUp size={12} />
-        <ChevronDown size={12} />
-      </span>
     </div>
   );
 }

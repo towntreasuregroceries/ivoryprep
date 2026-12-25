@@ -72,6 +72,20 @@ class StemAudioPlayer {
     return { name, duration: audioBuffer.duration };
   }
 
+  public loadStemBuffer(slot: StemSlot, audioBuffer: AudioBuffer, name: string): void {
+    this.unloadStem(slot);
+    this.stems[slot] = {
+      buffer: audioBuffer,
+      url: '',
+      name,
+      shifter: null,
+      gainNode: null,
+    };
+    if (this.isPlaying) {
+      this.startSlot(slot, this.currentSec);
+    }
+  }
+
   public unloadStem(slot: StemSlot): void {
     this.stopSlot(slot);
     const existing = this.stems[slot];
