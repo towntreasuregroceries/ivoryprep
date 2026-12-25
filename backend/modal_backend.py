@@ -1,0 +1,310 @@
+"""
+IvoryPrep — Permanent Serverless GPU Backend (Modal)
+
+Deploys a real Transkun V2 (+ optional htdemucs_6s for full-band songs) FastAPI
+service on a Modal T4 GPU. Costs $0 when idle; wakes up automatically when you
+paste a YouTube link or upload an MP3 inside IvoryPrep.
+
+Endpoints:
+  GET  /health           -> {"ok": true, "engine": "transkun-v2"}
+  POST /transcribe       -> JSON {"url": "...", "song_type": "solo_piano" | "full_band"}
+  POST /transcribe-file  -> multipart/form-data (file + optional song_type)
+
+Deploy:
+  pip install modal
+  modal token new
+  modal deploy backend/modal_backend.py
+"""
+
+from __future__ import annotations
+
+import base64
+import math
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Literal
+
+import modal
+
+APP_NAME = "ivoryprep-transcriber"
+
+app = modal.App(APP_NAME)
+
+# Container image with ffmpeg, yt-dlp, Transkun V2, Demucs, and FastAPI
+image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("ffmpeg", "git", "libsndfile1")
+    .pip_install(
+        "fastapi[standard]>=0.115.0",
+        "python-multipart>=0.0.12",
+        "yt-dlp>=2025.1.1",
+        "transkun>=2.0.0",
+        "pretty_midi>=0.2.10",
+        "librosa>=0.10.2",
+        "soundfile>=0.12.1",
+        "demucs>=4.0.1",
+        "torch>=2.2.0",
+        "torchaudio>=2.2.0",
+    )
+)
+
+
+def _slugify(name: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", name.lower()).strip("-")
+    return s[:64] or "song"
+
+
+def _to_mp3(src: Path, dst: Path, bitrate: str = "128k") -> Path:
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-b:a", bitrate, str(dst)],
+        check=True,
+    )
+    return dst
+
+
+def _split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
+    notes_raw.sort(key=lambda x: (x["startBeat"], x["pitch"]))
+    rolling_center = 60.0
+    out: list[dict] = []
+    for i, rn in enumerate(notes_raw):
+        p = rn["pitch"]
+        if p <= 52:
+            hand = "L"
+        elif p >= 67:
+            hand = "R"
+        else:
+            hand = "L" if p < rolling_center else "R"
+        rolling_center = rolling_center * 0.96 + max(54, min(66, p)) * 0.04
+        out.append(
+            {
+                "id": f"n-{i}",
+                "pitch": int(p),
+                "startBeat": round(float(rn["startBeat"]), 3),
+                "durationBeats": round(max(0.15, float(rn["durationBeats"])), 3),
+                "velocity": int(rn["velocity"]),
+                "hand": hand,
+            }
+        )
+    return out
+
+
+def _infer_bar_chords(notes: list[dict], total_beats: int, beats_per_bar: int = 4) -> list[dict]:
+    chords: list[dict] = []
+    for b in range(0, int(total_beats), beats_per_bar):
+        bar_notes = [n for n in notes if b <= n["startBeat"] < b + beats_per_bar]
+        if not bar_notes:
+            continue
+        low = min(bar_notes, key=lambda x: x["pitch"])
+        root_pc = low["pitch"] % 12
+        pcs = {n["pitch"] % 12 for n in bar_notes}
+        has_min3 = ((root_pc + 3) % 12) in pcs
+        has_maj3 = ((root_pc + 4) % 12) in pcs
+        has_min7 = ((root_pc + 10) % 12) in pcs
+        has_maj7 = ((root_pc + 11) % 12) in pcs
+        quality = ""
+        if has_min3 and not has_maj3:
+            quality = "m7" if has_min7 else "m"
+        elif has_maj7:
+            quality = "maj7"
+        elif has_min7:
+            quality = "7"
+        chords.append(
+            {
+                "startBeat": b,
+                "durationBeats": beats_per_bar,
+                "rootPc": root_pc,
+                "quality": quality,
+            }
+        )
+    return chords
+
+
+def _separate_full_band(audio_path: Path, work_dir: Path) -> tuple[Path, Path | None]:
+    sep_root = work_dir / "stems"
+    sep_root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["demucs", "-n", "htdemucs_6s", "-o", str(sep_root), str(audio_path)],
+        check=True,
+    )
+    stem_dir = sep_root / "htdemucs_6s" / audio_path.stem
+    piano_wav = stem_dir / "piano.wav"
+    if piano_wav.exists():
+        piano_mp3 = _to_mp3(piano_wav, work_dir / "isolated_piano.mp3", "128k")
+        return piano_wav, piano_mp3
+    return audio_path, None
+
+
+def _run_transcription_pipeline(
+    audio_path: Path,
+    title: str,
+    work_dir: Path,
+    song_type: Literal["solo_piano", "full_band"] = "solo_piano",
+) -> dict:
+    import librosa
+    import pretty_midi
+    import torch
+
+    slug = _slugify(title)
+
+    # Always export compressed original.mp3 so IvoryPrep's "Song + Piano" mode works
+    orig_mp3 = _to_mp3(audio_path, work_dir / "original.mp3", "128k")
+
+    piano_mp3: Path | None = None
+    if song_type == "full_band":
+        tx_wav, piano_mp3 = _separate_full_band(audio_path, work_dir)
+    else:
+        tx_wav = audio_path
+
+    mid_path = work_dir / f"{slug}.mid"
+    device_flag = "cuda" if torch.cuda.is_available() else "cpu"
+    subprocess.run(
+        ["transkun", str(tx_wav), str(mid_path), "--device", device_flag],
+        check=True,
+    )
+
+    y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
+    tempo_est, _ = librosa.beat.beat_track(y=y, sr=sr)
+    bpm_val = float(tempo_est[0] if hasattr(tempo_est, "__len__") else tempo_est) or 100.0
+    bpm = max(40, min(220, round(bpm_val)))
+
+    pm = pretty_midi.PrettyMIDI(str(mid_path))
+    raw_notes: list[dict] = []
+    for inst in pm.instruments:
+        if inst.is_drum:
+            continue
+        for n in inst.notes:
+            raw_notes.append(
+                {
+                    "pitch": n.pitch,
+                    "startBeat": n.start * bpm / 60.0,
+                    "durationBeats": max(0.15, (n.end - n.start) * bpm / 60.0),
+                    "velocity": n.velocity,
+                }
+            )
+
+    notes = _split_hands_dynamic(raw_notes)
+    max_beat = max((n["startBeat"] + n["durationBeats"] for n in notes), default=16.0)
+    total_beats = int(math.ceil(max_beat / 4.0) * 4)
+    chords = _infer_bar_chords(notes, total_beats, 4)
+
+    song_data = {
+        "id": f"modal-{slug}",
+        "title": title,
+        "artist": "Transkun V2",
+        "bpm": bpm,
+        "timeSignature": [4, 4],
+        "keyPc": chords[0]["rootPc"] if chords else 0,
+        "keyMinor": bool(
+            chords
+            and chords[0]["quality"].startswith("m")
+            and not chords[0]["quality"].startswith("maj")
+        ),
+        "totalBeats": total_beats,
+        "notes": notes,
+        "chords": chords,
+        "source": "gig-pack",
+    }
+
+    result: dict = {
+        "song": song_data,
+        "bandAudioBase64": base64.b64encode(orig_mp3.read_bytes()).decode("ascii"),
+    }
+    if piano_mp3 and piano_mp3.exists():
+        result["pianoAudioBase64"] = base64.b64encode(piano_mp3.read_bytes()).decode("ascii")
+    return result
+
+
+@app.function(
+    image=image,
+    gpu="T4",
+    timeout=300,
+    scaledown_window=60,
+)
+@modal.asgi_app()
+def fastapi_app():
+    from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+    from fastapi.middleware.cors import CORSMiddleware
+    from pydantic import BaseModel
+
+    web_app = FastAPI(title="IvoryPrep Transkun V2 API")
+    web_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    class TranscribeRequest(BaseModel):
+        url: str
+        song_type: Literal["solo_piano", "full_band"] = "solo_piano"
+
+    @web_app.get("/health")
+    def health():
+        return {"ok": True, "engine": "transkun-v2"}
+
+    @web_app.post("/transcribe")
+    def transcribe_youtube(req: TranscribeRequest):
+        url = req.url.strip()
+        if not url:
+            raise HTTPException(status_code=400, detail="Missing YouTube URL.")
+        work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_yt_"))
+        try:
+            out_tpl = str(work_dir / "%(title).60s.%(ext)s")
+            subprocess.run(
+                [
+                    "yt-dlp",
+                    "-x",
+                    "--audio-format",
+                    "wav",
+                    "--audio-quality",
+                    "0",
+                    "--no-playlist",
+                    "-o",
+                    out_tpl,
+                    url,
+                ],
+                check=True,
+            )
+            wavs = sorted(work_dir.glob("*.wav"))
+            if not wavs:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Could not extract audio from that YouTube URL.",
+                )
+            audio_file = wavs[0]
+            return _run_transcription_pipeline(
+                audio_file, audio_file.stem, work_dir, req.song_type
+            )
+        except HTTPException:
+            raise
+        except subprocess.CalledProcessError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Transcription step failed (exit {exc.returncode}).",
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    @web_app.post("/transcribe-file")
+    async def transcribe_file(
+        file: UploadFile = File(...),
+        song_type: Literal["solo_piano", "full_band"] = Form("solo_piano"),
+    ):
+        work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_file_"))
+        try:
+            suffix = Path(file.filename or "upload.mp3").suffix or ".mp3"
+            raw_path = work_dir / f"input{suffix}"
+            raw_path.write_bytes(await file.read())
+            title = Path(file.filename or "Uploaded Song").stem
+            return _run_transcription_pipeline(raw_path, title, work_dir, song_type)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    return web_app
