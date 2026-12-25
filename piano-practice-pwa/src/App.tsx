@@ -474,12 +474,18 @@ export function App() {
     const apiBase = backendUrl.trim().replace(/\/+$/, '');
     if (!apiBase) {
       setShowBackendCfg(true);
-      showToast('Connect your free Colab Live Backend URL (or upload the MP3 above).');
+      setYtError('No transcription server is connected yet. Tap Backend below to configure or clear a bad URL.');
+      return;
+    }
+
+    if (apiBase.includes('colab.research.google.com') || apiBase.includes('github.com')) {
+      setShowBackendCfg(true);
+      setYtError('That is a webpage link, not a live API server URL. A real GPU server URL (like Modal or trycloudflare.com) is required.');
       return;
     }
 
     setYtLoading(true);
-    setTxStatus('Downloading & running Transkun V2 / ByteDance on Colab…');
+    setTxStatus('Downloading & running neural transcription…');
     try {
       const res = await fetch(`${apiBase}/transcribe`, {
         method: 'POST',
@@ -487,8 +493,15 @@ export function App() {
         body: JSON.stringify({ url: parsed.normalizedUrl }),
       });
       if (!res.ok) {
-        const msg = await res.text();
-        throw new Error(msg || `Backend returned HTTP ${res.status}`);
+        const contentType = res.headers.get('content-type') ?? '';
+        if (res.status === 405) {
+          throw new Error('This server URL rejected the request (HTTP 405). Make sure it is a live IvoryPrep API endpoint, not a webpage link.');
+        }
+        if (contentType.includes('application/json')) {
+          const errJson = (await res.json()) as { detail?: string; error?: string };
+          throw new Error(errJson.detail || errJson.error || `Server error (HTTP ${res.status}).`);
+        }
+        throw new Error(`Server returned HTTP ${res.status}. Double-check that your transcription server is running.`);
       }
       const payload = (await res.json()) as {
         song: SongData;
@@ -519,7 +532,8 @@ export function App() {
       setYtInput('');
       showToast(`Transcribed ${newSong.notes.length} notes from YouTube!`);
     } catch (err) {
-      setYtError(err instanceof Error ? err.message : 'Failed to reach Live Backend.');
+      const msg = err instanceof Error ? err.message : 'Could not reach the transcription server.';
+      setYtError(msg.includes('<html') ? 'Invalid server response (received a webpage instead of JSON API).' : msg);
     } finally {
       setYtLoading(false);
       setTxStatus(null);
@@ -962,9 +976,9 @@ export function App() {
                 type="button"
                 className="cfg-toggle-btn"
                 onClick={() => setShowBackendCfg((v) => !v)}
-                title="Configure Live Colab Backend URL"
+                title="Configure Live Transcription Server URL"
               >
-                <Settings2 size={12} /> {backendUrl ? 'Connected' : 'Backend'}
+                <Settings2 size={12} /> {backendUrl && !backendUrl.includes('colab.research') && !backendUrl.includes('github.com') ? 'Server Set' : 'Backend'}
               </button>
             </div>
 
@@ -1006,28 +1020,41 @@ export function App() {
                     <ExternalLink size={12} /> Open Colab
                   </a>
                 </div>
-                {!backendUrl && (
-                  <p className="yt-hint-text">
-                    Tap <strong>Copy URL for Colab</strong> → <strong>Open Colab</strong>, paste it in Step 1, and hit Run on the free T4 GPU. Or leave Step 7 running and paste the <code>trycloudflare.com</code> URL into <strong>Backend</strong> for 1-click transcription right here.
-                  </p>
-                )}
               </div>
             )}
 
             {showBackendCfg && (
               <div className="backend-cfg-box">
                 <label className="backend-label">
-                  Live Transcription Backend URL (Colab Step 7)
+                  Live Transcription API URL
                 </label>
-                <input
-                  type="url"
-                  className="backend-input"
-                  placeholder="https://xxxx.trycloudflare.com"
-                  value={backendUrl}
-                  onChange={(e) => setBackendUrl(e.target.value)}
-                />
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    type="url"
+                    className="backend-input"
+                    placeholder="https://xxxx.trycloudflare.com"
+                    value={backendUrl}
+                    onChange={(e) => {
+                      setBackendUrl(e.target.value);
+                      if (ytError) setYtError(null);
+                    }}
+                  />
+                  {backendUrl && (
+                    <button
+                      type="button"
+                      className="copy-btn"
+                      onClick={() => {
+                        setBackendUrl('');
+                        setYtError(null);
+                        showToast('Cleared server URL.');
+                      }}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
                 <p className="yt-hint-text">
-                  Paste the <code>trycloudflare.com</code> URL printed by Step 7 of <code>IvoryPrep_0Bob_Pipeline.ipynb</code>.
+                  Must be a live API endpoint (not a <code>colab.research.google.com</code> webpage link).
                 </p>
               </div>
             )}
