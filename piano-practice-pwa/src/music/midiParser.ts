@@ -1,8 +1,9 @@
-import type { ChordEvent, Hand, NoteEvent, SongData } from '../types/music';
+import type { ChordEvent, Hand, NoteEvent, PedalEvent, SongData } from '../types/music';
 import { mod12 } from './theory';
 
 /**
- * Minimal, dependency-free Standard MIDI File (.mid) parser with a dynamic LH/RH hand splitter.
+ * Minimal, dependency-free Standard MIDI File (.mid) parser with CC64 sustain pedal
+ * extraction and a dynamic LH/RH hand splitter.
  */
 export async function parseMidiFile(file: File): Promise<SongData> {
   const buf = await file.arrayBuffer();
@@ -58,9 +59,18 @@ export async function parseMidiFile(file: File): Promise<SongData> {
     endTick: number;
     velocity: number;
     track: number;
+    ch: number;
+  }
+
+  interface RawPedalCc {
+    tick: number;
+    value: number;
+    track: number;
+    ch: number;
   }
 
   const rawNotes: RawNote[] = [];
+  const rawPedalCcs: RawPedalCc[] = [];
 
   for (let t = 0; t < trackCount && pos + 8 <= view.byteLength; t++) {
     const chunkId = readStr(4);
@@ -119,7 +129,7 @@ export async function parseMidiFile(file: File): Promise<SongData> {
           } else {
             const on = active.get(key);
             if (on) {
-              rawNotes.push({ pitch, startTick: on.startTick, endTick: tick, velocity: on.velocity, track: t });
+              rawNotes.push({ pitch, startTick: on.startTick, endTick: tick, velocity: on.velocity, track: t, ch });
               active.delete(key);
             }
           }
@@ -129,8 +139,14 @@ export async function parseMidiFile(file: File): Promise<SongData> {
           const key = (ch << 8) | pitch;
           const on = active.get(key);
           if (on) {
-            rawNotes.push({ pitch, startTick: on.startTick, endTick: tick, velocity: on.velocity, track: t });
+            rawNotes.push({ pitch, startTick: on.startTick, endTick: tick, velocity: on.velocity, track: t, ch });
             active.delete(key);
+          }
+        } else if (type === 0xb0) {
+          const ccNum = view.getUint8(pos++);
+          const ccVal = view.getUint8(pos++);
+          if (ccNum === 64) {
+            rawPedalCcs.push({ tick, value: ccVal, track: t, ch });
           }
         } else if (type === 0xc0 || type === 0xd0) {
           pos += 1;
@@ -143,12 +159,53 @@ export async function parseMidiFile(file: File): Promise<SongData> {
   }
 
   rawNotes.sort((a, b) => a.startTick - b.startTick || a.pitch - b.pitch);
+  const maxTick = Math.max(
+    rawNotes.reduce((acc, n) => Math.max(acc, n.endTick), 0),
+    rawPedalCcs.reduce((acc, c) => Math.max(acc, c.tick), 0)
+  );
+
+  // Convert CC64 events into merged pedal intervals (bridging micro-flutter dips <= 60ms)
+  rawPedalCcs.sort((a, b) => a.tick - b.tick);
+  const bridgeBeats = (0.06 * bpm) / 60;
+  const minPedalBeats = (0.03 * bpm) / 60;
+  const rawIntervals: PedalEvent[] = [];
+  let downBeat: number | null = null;
+  for (const cc of rawPedalCcs) {
+    const beat = cc.tick / ticksPerBeat;
+    if (cc.value >= 64 && downBeat === null) {
+      downBeat = beat;
+    } else if (cc.value < 64 && downBeat !== null) {
+      if (beat - downBeat >= minPedalBeats) {
+        rawIntervals.push({ startBeat: downBeat, endBeat: beat });
+      }
+      downBeat = null;
+    }
+  }
+  if (downBeat !== null) {
+    const endBeat = maxTick / ticksPerBeat;
+    if (endBeat - downBeat >= minPedalBeats) {
+      rawIntervals.push({ startBeat: downBeat, endBeat });
+    }
+  }
+
+  const pedalEvents: PedalEvent[] = [];
+  for (const iv of rawIntervals) {
+    const prev = pedalEvents[pedalEvents.length - 1];
+    if (prev && iv.startBeat - prev.endBeat <= bridgeBeats) {
+      prev.endBeat = Math.max(prev.endBeat, iv.endBeat);
+    } else {
+      pedalEvents.push({
+        startBeat: Math.round(iv.startBeat * 1000) / 1000,
+        endBeat: Math.round(iv.endBeat * 1000) / 1000,
+      });
+    }
+  }
 
   // Dynamic LH/RH hand splitter (moving center based on rolling pitch distribution)
   let rollingCenter = 60;
   const notes: NoteEvent[] = rawNotes.map((rn, idx) => {
     const startBeat = rn.startTick / ticksPerBeat;
-    const durationBeats = Math.max(0.15, (rn.endTick - rn.startTick) / ticksPerBeat);
+    const durationBeats = Math.max(0.08, (rn.endTick - rn.startTick) / ticksPerBeat);
     let hand: Hand = rn.pitch < rollingCenter ? 'L' : 'R';
     if (rn.pitch <= 52) hand = 'L';
     else if (rn.pitch >= 67) hand = 'R';
@@ -159,19 +216,59 @@ export async function parseMidiFile(file: File): Promise<SongData> {
       pitch: rn.pitch,
       startBeat: Math.round(startBeat * 1000) / 1000,
       durationBeats: Math.round(durationBeats * 1000) / 1000,
+      sustainBeats: Math.round(durationBeats * 1000) / 1000,
       velocity: rn.velocity,
       hand,
     };
   });
 
-  const maxBeat = notes.reduce((acc, n) => Math.max(acc, n.startBeat + n.durationBeats), 16);
+  // Apply CC64 sustain pedal extension with small catch window & same-pitch re-articulation
+  const catchBeats = (0.06 * bpm) / 60;
+  const reStrikeGuard = (0.015 * bpm) / 60;
+  const maxSustainBeats = (12.0 * bpm) / 60;
+  const byPitch = new Map<number, NoteEvent[]>();
+  for (const n of notes) {
+    const list = byPitch.get(n.pitch) ?? [];
+    list.push(n);
+    byPitch.set(n.pitch, list);
+  }
+  for (const list of byPitch.values()) {
+    list.sort((a, b) => a.startBeat - b.startBeat);
+    for (let i = 0; i < list.length; i++) {
+      const n = list[i];
+      const keyEnd = n.startBeat + n.durationBeats;
+      let susEnd = keyEnd;
+      for (const p of pedalEvents) {
+        if (p.startBeat <= susEnd + catchBeats && p.endBeat > susEnd) {
+          susEnd = p.endBeat;
+        }
+      }
+      if (i + 1 < list.length) {
+        const nextStart = list[i + 1].startBeat;
+        if (susEnd > nextStart - reStrikeGuard) {
+          susEnd = Math.max(keyEnd, nextStart - reStrikeGuard);
+        }
+      }
+      const susBeats = Math.min(maxSustainBeats, Math.max(n.durationBeats, susEnd - n.startBeat));
+      n.sustainBeats = Math.round(susBeats * 1000) / 1000;
+    }
+  }
+
+  const maxBeat = notes.reduce(
+    (acc, n) => Math.max(acc, n.startBeat + Math.max(n.durationBeats, n.sustainBeats ?? 0)),
+    16
+  );
   const beatsPerBar = timeSignature[0];
   const totalBeats = Math.ceil(maxBeat / beatsPerBar) * beatsPerBar;
 
-  // Infer simple bar-level chords from pitch classes present in each bar
+  // Infer simple bar-level chords from pitch classes sounding in each bar
   const chords: ChordEvent[] = [];
   for (let b = 0; b < totalBeats; b += beatsPerBar) {
-    const barNotes = notes.filter((n) => n.startBeat >= b && n.startBeat < b + beatsPerBar);
+    const barNotes = notes.filter(
+      (n) =>
+        n.startBeat < b + beatsPerBar &&
+        n.startBeat + Math.max(n.durationBeats, n.sustainBeats ?? 0) > b + 0.05
+    );
     if (barNotes.length === 0) continue;
     const lowNote = barNotes.reduce((a, c) => (a.pitch <= c.pitch ? a : c));
     const rootPc = mod12(lowNote.pitch);
@@ -198,6 +295,7 @@ export async function parseMidiFile(file: File): Promise<SongData> {
     totalBeats,
     notes,
     chords,
+    pedalEvents,
     source: 'midi',
   };
 }

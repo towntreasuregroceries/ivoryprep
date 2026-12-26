@@ -187,7 +187,7 @@ export function App() {
     }, 3400);
   }, []);
 
-  // Refs for smooth 60fps animation loop
+  // Refs for jitter-free Web Audio lookahead scheduler + smooth 60fps visuals
   const beatRef = useRef(currentBeat);
   beatRef.current = currentBeat;
   const isPlayingRef = useRef(isPlaying);
@@ -199,17 +199,129 @@ export function App() {
   const transposeRef = useRef(transpose);
   transposeRef.current = transpose;
   const tempoScaleRef = useRef(tempoScale);
-  tempoScaleRef.current = tempoScale;
   const songRef = useRef(song);
   songRef.current = song;
   const loopRef = useRef({ enabled: loopEnabled, start: loopStartBeat, end: loopEndBeat });
   loopRef.current = { enabled: loopEnabled, start: loopStartBeat, end: loopEndBeat };
 
-  const firedNotesRef = useRef<Set<string>>(new Set());
-  const firedChordsRef = useRef<Set<number>>(new Set());
+  // Audio-clock anchor for Piano Only mode (or when no real audio stem is attached)
+  const localClockRef = useRef({ startSongSec: 0, startCtxTime: 0 });
+  const nextNoteIdxRef = useRef(0);
+  const nextChordIdxRef = useRef(0);
   const lastMetroBeatRef = useRef<number>(-1);
 
   const beatsToSec = useCallback((beat: number, bpm = songRef.current.bpm) => (beat / bpm) * 60, []);
+
+  // Precompute sorted playback notes with bridged CC64 sustain pedal extension & re-articulation
+  const playbackNotes = useMemo(() => {
+    const rawPedals = [...(song.pedalEvents ?? [])].sort((a, b) => a.startBeat - b.startBeat);
+    const mergedPedals: Array<{ startBeat: number; endBeat: number }> = [];
+    const bridgeGapBeats = (0.06 * song.bpm) / 60;
+    for (const p of rawPedals) {
+      if (p.endBeat <= p.startBeat + 0.02) continue;
+      if (mergedPedals.length > 0 && p.startBeat - mergedPedals[mergedPedals.length - 1].endBeat <= bridgeGapBeats) {
+        mergedPedals[mergedPedals.length - 1].endBeat = Math.max(
+          mergedPedals[mergedPedals.length - 1].endBeat,
+          p.endBeat
+        );
+      } else {
+        mergedPedals.push({ startBeat: p.startBeat, endBeat: p.endBeat });
+      }
+    }
+
+    const sorted = [...song.notes]
+      .sort((a, b) => a.startBeat - b.startBeat || a.pitch - b.pitch)
+      .map((n) => ({
+        note: n,
+        effectiveSustainBeats: Math.max(n.durationBeats, n.sustainBeats ?? n.durationBeats),
+        pedalHeld: false,
+      }));
+
+    // Re-apply CC64 pedal intervals with a small catch window (fixes JSONs missing sustainBeats or slight offsets)
+    const catchBeats = (0.06 * song.bpm) / 60;
+    const maxSustainBeats = (12.0 * song.bpm) / 60;
+    const byPitch = new Map<number, typeof sorted>();
+    for (const entry of sorted) {
+      const list = byPitch.get(entry.note.pitch) ?? [];
+      list.push(entry);
+      byPitch.set(entry.note.pitch, list);
+    }
+
+    for (const list of byPitch.values()) {
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i];
+        const keyEndBeat = entry.note.startBeat + entry.note.durationBeats;
+        let susEnd = entry.note.startBeat + entry.effectiveSustainBeats;
+        let pedalHeld = susEnd > keyEndBeat + 0.04;
+        for (const p of mergedPedals) {
+          if (p.startBeat <= susEnd + catchBeats && p.endBeat > susEnd) {
+            susEnd = p.endBeat;
+            pedalHeld = true;
+          }
+        }
+        // Stop sustain cleanly just before the same pitch is struck again
+        if (i + 1 < list.length) {
+          const nextStart = list[i + 1].note.startBeat;
+          const guard = (0.015 * song.bpm) / 60;
+          if (susEnd > nextStart - guard) {
+            susEnd = Math.max(keyEndBeat, nextStart - guard);
+          }
+        }
+        entry.effectiveSustainBeats = Math.min(maxSustainBeats, Math.max(entry.note.durationBeats, susEnd - entry.note.startBeat));
+        entry.pedalHeld = pedalHeld;
+      }
+    }
+
+    return sorted;
+  }, [song.notes, song.pedalEvents, song.bpm]);
+
+  const playbackNotesRef = useRef(playbackNotes);
+  playbackNotesRef.current = playbackNotes;
+
+  const sortedChords = useMemo(
+    () => [...song.chords].sort((a, b) => a.startBeat - b.startBeat),
+    [song.chords]
+  );
+  const sortedChordsRef = useRef(sortedChords);
+  sortedChordsRef.current = sortedChords;
+
+  const resetSchedCursors = useCallback((startBeat: number) => {
+    const eps = 0.004;
+    const notes = playbackNotesRef.current;
+    let lo = 0;
+    let hi = notes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (notes[mid].note.startBeat < startBeat - eps) lo = mid + 1;
+      else hi = mid;
+    }
+    nextNoteIdxRef.current = lo;
+
+    const chords = sortedChordsRef.current;
+    let cIdx = 0;
+    while (cIdx < chords.length && chords[cIdx].startBeat < startBeat - eps) cIdx++;
+    nextChordIdxRef.current = cIdx;
+
+    lastMetroBeatRef.current = Math.floor(startBeat) - 1;
+  }, []);
+
+  const readCurrentSongSec = useCallback((useStemClock: boolean): number => {
+    if (useStemClock && stemPlayer.hasAnyStem()) {
+      return stemPlayer.getCurrentTimeSec();
+    }
+    const ctx = audioEngine.getContext();
+    if (!ctx) return localClockRef.current.startSongSec;
+    const elapsed = Math.max(0, ctx.currentTime - localClockRef.current.startCtxTime);
+    return localClockRef.current.startSongSec + elapsed * tempoScaleRef.current;
+  }, []);
+
+  const anchorLocalClock = useCallback((songSec: number) => {
+    const ctx = audioEngine.ensureContext();
+    localClockRef.current = {
+      startSongSec: Math.max(0, songSec),
+      startCtxTime: ctx.currentTime,
+    };
+  }, []);
 
   // Effective mute state driven by Songscription-style PlaybackMode
   const effectiveMuteStemPiano = playbackMode === 'piano-only' ? true : mix.muteStemPiano;
@@ -221,14 +333,37 @@ export function App() {
   // - In "Piano Only" mode, transpose the piano sound along with the visuals (like songscription.ai).
   const audioTranspose = playbackMode === 'piano-only' ? transpose : 0;
 
-  // Sync stem player parameters in real time
+  // Sync stem player parameters in real time (without jumping the local clock on tempo change)
   useEffect(() => {
     stemPlayer.setTranspose(audioTranspose);
   }, [audioTranspose]);
 
   useEffect(() => {
+    const prevTempo = tempoScaleRef.current;
+    if (isPlayingRef.current && Math.abs(prevTempo - tempoScale) > 0.0001) {
+      const curSec = readCurrentSongSec(playbackModeRef.current === 'song-plus-piano');
+      const ctx = audioEngine.getContext();
+      if (ctx) {
+        localClockRef.current = { startSongSec: curSec, startCtxTime: ctx.currentTime };
+      }
+    }
+    tempoScaleRef.current = tempoScale;
     stemPlayer.setTempo(tempoScale);
-  }, [tempoScale]);
+  }, [tempoScale, readCurrentSongSec]);
+
+  // Stop silent stem playback (and SoundTouchJS CPU load) when switching to Piano Only mode mid-play
+  useEffect(() => {
+    if (!isPlayingRef.current) return;
+    if (playbackMode === 'piano-only') {
+      const curSec = beatsToSec(beatRef.current);
+      anchorLocalClock(curSec);
+      stemPlayer.pause();
+    } else if (stemPlayer.hasAnyStem()) {
+      const curSec = beatsToSec(beatRef.current);
+      anchorLocalClock(curSec);
+      stemPlayer.play(curSec);
+    }
+  }, [playbackMode, beatsToSec, anchorLocalClock]);
 
   useEffect(() => {
     stemPlayer.setMix(
@@ -255,10 +390,9 @@ export function App() {
     setCurrentBeat(0);
     setLoopStartBeat(0);
     setLoopEndBeat(Math.min(song.totalBeats, song.timeSignature[0] * 2));
-    firedNotesRef.current.clear();
-    firedChordsRef.current.clear();
-    lastMetroBeatRef.current = -1;
-  }, [activeSongId, song.totalBeats, song.timeSignature]);
+    localClockRef.current = { startSongSec: 0, startCtxTime: 0 };
+    resetSchedCursors(0);
+  }, [activeSongId, song.totalBeats, song.timeSignature, resetSchedCursors]);
 
   const seekBeat = useCallback(
     (nextBeat: number) => {
@@ -266,16 +400,22 @@ export function App() {
       beatRef.current = clamped;
       setCurrentBeat(clamped);
       audioEngine.stopAllVoices();
-      firedNotesRef.current.clear();
-      firedChordsRef.current.clear();
-      lastMetroBeatRef.current = Math.floor(clamped) - 1;
-      stemPlayer.seek(beatsToSec(clamped));
+      resetSchedCursors(clamped);
+      const targetSec = beatsToSec(clamped);
+      if (isPlayingRef.current) {
+        anchorLocalClock(targetSec);
+      } else {
+        localClockRef.current.startSongSec = targetSec;
+      }
+      if (playbackModeRef.current === 'song-plus-piano') {
+        stemPlayer.seek(targetSec);
+      }
     },
-    [beatsToSec]
+    [beatsToSec, resetSchedCursors, anchorLocalClock]
   );
 
   const togglePlay = useCallback(() => {
-    audioEngine.ensureContext();
+    const ctx = audioEngine.ensureContext();
     setIsPlaying((prev) => {
       const next = !prev;
       if (next) {
@@ -285,48 +425,53 @@ export function App() {
           beatRef.current = 0;
           setCurrentBeat(0);
         }
-        firedNotesRef.current.clear();
-        firedChordsRef.current.clear();
-        lastMetroBeatRef.current = Math.floor(startBeat) - 1;
-        stemPlayer.play(beatsToSec(startBeat));
+        const startSec = beatsToSec(startBeat);
+        resetSchedCursors(startBeat);
+        // Tiny 15ms safety lead so the very first chord triggers cleanly on the hardware clock
+        localClockRef.current = { startSongSec: startSec, startCtxTime: ctx.currentTime + 0.015 };
+        if (playbackModeRef.current === 'song-plus-piano' && stemPlayer.hasAnyStem()) {
+          stemPlayer.play(startSec);
+        }
       } else {
         audioEngine.stopAllVoices();
         stemPlayer.pause();
       }
       return next;
     });
-  }, [beatsToSec]);
+  }, [beatsToSec, resetSchedCursors]);
 
-  // Main 60fps playback scheduler (clock-locked to Web Audio stem when available)
+  // Sample-accurate Web Audio lookahead scheduler + decoupled 60fps visual playhead
   useEffect(() => {
     if (!isPlaying) return;
+    const LOOKAHEAD_SEC = 0.12;
+    const SCHED_INTERVAL_MS = 25;
     let rafId = 0;
-    let lastTs = performance.now();
 
-    const tick = (now: number) => {
-      const dtSec = Math.min(0.1, (now - lastTs) / 1000);
-      lastTs = now;
+    const scheduleAhead = () => {
+      const ctx = audioEngine.getContext();
+      if (!ctx) return;
 
       const curSong = songRef.current;
       const curMix = mixRef.current;
       const mode = playbackModeRef.current;
-      const effectiveBpm = curSong.bpm * tempoScaleRef.current;
-      const prevBeat = beatRef.current;
-      // Lock beat clock directly to the playing MP3 stem to prevent drift on mobile
-      let nextBeat = stemPlayer.hasAnyStem()
-        ? (stemPlayer.getCurrentTimeSec() * curSong.bpm) / 60
-        : prevBeat + (dtSec * effectiveBpm) / 60;
+      const tempo = tempoScaleRef.current;
+      const useStemClock = mode === 'song-plus-piano' && stemPlayer.hasAnyStem();
+      const nowSongSec = readCurrentSongSec(useStemClock);
+      const secPerBeatSong = 60 / Math.max(1, curSong.bpm);
+      const nowBeat = nowSongSec / secPerBeatSong;
 
-      // Loop handling
+      // Loop & end-of-song handling
       const lp = loopRef.current;
-      if (lp.enabled && lp.end > lp.start + 0.5 && nextBeat >= lp.end) {
-        nextBeat = lp.start;
+      if (lp.enabled && lp.end > lp.start + 0.5 && nowBeat >= lp.end) {
+        const loopSec = lp.start * secPerBeatSong;
         audioEngine.stopAllVoices();
-        firedNotesRef.current.clear();
-        firedChordsRef.current.clear();
-        lastMetroBeatRef.current = Math.floor(nextBeat) - 1;
-        stemPlayer.seek(beatsToSec(nextBeat, curSong.bpm));
-      } else if (nextBeat >= curSong.totalBeats) {
+        resetSchedCursors(lp.start);
+        anchorLocalClock(loopSec);
+        if (useStemClock) stemPlayer.seek(loopSec);
+        beatRef.current = lp.start;
+        return;
+      }
+      if (nowBeat >= curSong.totalBeats) {
         beatRef.current = 0;
         setCurrentBeat(0);
         setIsPlaying(false);
@@ -335,59 +480,96 @@ export function App() {
         return;
       }
 
-      // Only transpose audio in Piano Only mode; keep Song + Piano in the original song key
+      const horizonSongSec = nowSongSec + LOOKAHEAD_SEC * tempo;
+      const horizonBeat = horizonSongSec / secPerBeatSong;
+      const effectiveSecPerBeat = 60 / Math.max(1, curSong.bpm * tempo);
       const curAudioTranspose = mode === 'piano-only' ? transposeRef.current : 0;
 
-      // Schedule transcribed MIDI piano notes with real CC64 sustain pedal duration
-      const secPerBeat = 60 / Math.max(1, effectiveBpm);
-      for (const note of curSong.notes) {
-        if (note.startBeat >= prevBeat - 0.5 && note.startBeat <= nextBeat && !firedNotesRef.current.has(note.id)) {
-          firedNotesRef.current.add(note.id);
-          const isMuted = note.hand === 'L' ? curMix.muteLH : curMix.muteRH;
-          const vol =
-            (note.hand === 'L' ? curMix.pianoLH : curMix.pianoRH) *
-            (mode === 'song-plus-piano' && stemPlayer.hasAnyStem() ? 0.58 : 1.0);
-          if (!isMuted && vol > 0.01) {
-            audioEngine.playPianoNote(
-              note.pitch + curAudioTranspose,
-              (note.sustainBeats ?? note.durationBeats) * secPerBeat,
-              note.velocity,
-              vol
-            );
-          }
+      // Helper to convert a song beat to exact AudioContext hardware time
+      const beatToAudioTime = (beat: number): number => {
+        const deltaSongSec = beat * secPerBeatSong - nowSongSec;
+        return ctx.currentTime + deltaSongSec / Math.max(0.25, tempo);
+      };
+
+      // Schedule piano notes with exact AudioContext timestamps & bridged sustain pedal duration
+      const notes = playbackNotesRef.current;
+      let idx = nextNoteIdxRef.current;
+      while (idx < notes.length && notes[idx].note.startBeat <= horizonBeat) {
+        const { note, effectiveSustainBeats, pedalHeld } = notes[idx++];
+        const startAt = beatToAudioTime(note.startBeat);
+        if (startAt < ctx.currentTime - 0.06) continue;
+        const isMuted = note.hand === 'L' ? curMix.muteLH : curMix.muteRH;
+        const vol =
+          (note.hand === 'L' ? curMix.pianoLH : curMix.pianoRH) *
+          (useStemClock ? 0.58 : 1.0);
+        if (!isMuted && vol > 0.01) {
+          audioEngine.playPianoNote(
+            note.pitch + curAudioTranspose,
+            effectiveSustainBeats * effectiveSecPerBeat,
+            note.velocity,
+            vol,
+            startAt,
+            pedalHeld
+          );
         }
       }
+      nextNoteIdxRef.current = idx;
 
       // Schedule synth band pad chords (only when no real audio stem is attached & not Piano Only)
       if (mode === 'song-plus-piano' && !stemPlayer.hasAnyStem() && !curMix.muteBand && curMix.band > 0.01) {
-        curSong.chords.forEach((chord, idx) => {
-          if (chord.startBeat >= prevBeat - 0.5 && chord.startBeat <= nextBeat && !firedChordsRef.current.has(idx)) {
-            firedChordsRef.current.add(idx);
-            const rootPc = transposePc(chord.bassPc ?? chord.rootPc, curAudioTranspose);
-            const pcs = getChordTonePcs(chord, curAudioTranspose);
-            audioEngine.playBandPad(36 + rootPc, pcs, chord.durationBeats * secPerBeat, curMix.band);
-          }
-        });
+        const chords = sortedChordsRef.current;
+        let cIdx = nextChordIdxRef.current;
+        while (cIdx < chords.length && chords[cIdx].startBeat <= horizonBeat) {
+          const chord = chords[cIdx++];
+          const startAt = beatToAudioTime(chord.startBeat);
+          if (startAt < ctx.currentTime - 0.08) continue;
+          const rootPc = transposePc(chord.bassPc ?? chord.rootPc, curAudioTranspose);
+          const pcs = getChordTonePcs(chord, curAudioTranspose);
+          audioEngine.playBandPad(
+            36 + rootPc,
+            pcs,
+            chord.durationBeats * effectiveSecPerBeat,
+            curMix.band,
+            startAt
+          );
+        }
+        nextChordIdxRef.current = cIdx;
       }
 
-      // Schedule metronome clicks
-      const metroBeat = Math.floor(nextBeat);
-      if (metroBeat > lastMetroBeatRef.current) {
-        lastMetroBeatRef.current = metroBeat;
-        if (!curMix.muteMetronome && curMix.metronome > 0.01) {
-          const isDownbeat = metroBeat % curSong.timeSignature[0] === 0;
-          audioEngine.playMetronomeClick(isDownbeat, curMix.metronome);
+      // Schedule metronome clicks on the exact audio clock
+      const horizonMetroBeat = Math.floor(horizonBeat);
+      while (lastMetroBeatRef.current < horizonMetroBeat) {
+        const nextMetro = lastMetroBeatRef.current + 1;
+        lastMetroBeatRef.current = nextMetro;
+        if (!curMix.muteMetronome && curMix.metronome > 0.01 && nextMetro >= 0) {
+          const startAt = beatToAudioTime(nextMetro);
+          if (startAt >= ctx.currentTime - 0.04) {
+            const isDownbeat = nextMetro % curSong.timeSignature[0] === 0;
+            audioEngine.playMetronomeClick(isDownbeat, curMix.metronome, startAt);
+          }
         }
       }
-
-      beatRef.current = nextBeat;
-      setCurrentBeat(nextBeat);
-      rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, beatsToSec]);
+    const schedTimer = window.setInterval(scheduleAhead, SCHED_INTERVAL_MS);
+    scheduleAhead();
+
+    const tickVisual = () => {
+      const curSong = songRef.current;
+      const mode = playbackModeRef.current;
+      const useStemClock = mode === 'song-plus-piano' && stemPlayer.hasAnyStem();
+      const nowBeat = Math.min(curSong.totalBeats, (readCurrentSongSec(useStemClock) * curSong.bpm) / 60);
+      beatRef.current = nowBeat;
+      setCurrentBeat(nowBeat);
+      rafId = requestAnimationFrame(tickVisual);
+    };
+
+    rafId = requestAnimationFrame(tickVisual);
+    return () => {
+      window.clearInterval(schedTimer);
+      cancelAnimationFrame(rafId);
+    };
+  }, [isPlaying, readCurrentSongSec, resetSchedCursors, anchorLocalClock]);
 
   // Keyboard shortcuts
   useEffect(() => {

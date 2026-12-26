@@ -91,27 +91,36 @@ def _split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
 
 
 def _extract_pedal_intervals(control_changes: list, total_sec: float) -> list[tuple[float, float]]:
-    """Convert MIDI CC64 sustain events into (start_sec, end_sec) intervals."""
+    """Convert MIDI CC64 sustain events into clean (start_sec, end_sec) intervals."""
     cc64 = sorted(
         (cc for cc in control_changes if getattr(cc, "number", None) == 64),
         key=lambda c: c.time,
     )
-    intervals: list[tuple[float, float]] = []
+    raw_intervals: list[tuple[float, float]] = []
     down_at: float | None = None
     for cc in cc64:
         if cc.value >= 64 and down_at is None:
             down_at = float(cc.time)
         elif cc.value < 64 and down_at is not None:
-            if cc.time > down_at + 0.02:
-                intervals.append((down_at, float(cc.time)))
+            if cc.time > down_at + 0.03:
+                raw_intervals.append((down_at, float(cc.time)))
             down_at = None
-    if down_at is not None and total_sec > down_at + 0.02:
-        intervals.append((down_at, total_sec))
-    return intervals
+    if down_at is not None and total_sec > down_at + 0.03:
+        raw_intervals.append((down_at, total_sec))
+
+    # Bridge tiny micro-flutter dips (<= 60ms) so held chords never stutter or drop prematurely
+    merged: list[tuple[float, float]] = []
+    for start, end in raw_intervals:
+        if merged and start - merged[-1][1] <= 0.06:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def _apply_sustain_pedal(raw_notes_sec: list[dict], pedal_intervals: list[tuple[float, float]]) -> None:
     """Compute sustain_end_sec per note using CC64 pedal intervals and same-pitch re-articulation."""
+    catch_sec = 0.06
     by_pitch: dict[int, list[dict]] = {}
     for rn in raw_notes_sec:
         by_pitch.setdefault(rn["pitch"], []).append(rn)
@@ -120,16 +129,16 @@ def _apply_sustain_pedal(raw_notes_sec: list[dict], pedal_intervals: list[tuple[
         for idx, rn in enumerate(pitch_notes):
             sustain_end = rn["end"]
             for p_start, p_end in pedal_intervals:
-                # If the note is still sounding while the pedal is held, extend it to pedal release
-                if p_start <= sustain_end and p_end > sustain_end:
+                # Catch notes held into or ending just before pedal-down (handles No-Ext offset jitter)
+                if p_start <= sustain_end + catch_sec and p_end > sustain_end:
                     sustain_end = p_end
             # Stop sustain just before the same pitch is struck again so re-played notes articulate cleanly
             if idx + 1 < len(pitch_notes):
                 next_start = pitch_notes[idx + 1]["start"]
-                if sustain_end > next_start - 0.01:
-                    sustain_end = max(rn["end"], next_start - 0.01)
-            # Safety cap so a stuck pedal never rings forever
-            rn["sustain_end"] = min(sustain_end, rn["start"] + 8.0)
+                if sustain_end > next_start - 0.015:
+                    sustain_end = max(rn["end"], next_start - 0.015)
+            # Safety cap so a stuck pedal never rings forever while letting long chords breathe
+            rn["sustain_end"] = min(sustain_end, rn["start"] + 12.0)
 
 
 # Krumhansl-Schmuckler tonal hierarchy profiles (12 pitch classes starting at tonic)
@@ -332,8 +341,8 @@ def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
 
     When reverb tails or synth shimmer wobble on a held piano note, Transkun
     can split one sustained note into 2-4 rapid same-pitch hits. Merge back
-    when the next hit starts within 110ms of the previous note ending (or
-    overlaps it) and is not a clearly louder deliberate re-strike.
+    only when the fragment starts closely after (or overlaps) the previous hit
+    AND is not a deliberate louder/fresh re-strike.
     """
     by_pitch: dict[int, list[dict]] = {}
     for rn in inst_notes:
@@ -347,8 +356,9 @@ def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
             gap = nxt["start"] - cur["end"]
             nxt_dur = nxt["end"] - nxt["start"]
             is_tail_continuation = (
-                gap <= 0.11
-                and (nxt["velocity"] <= cur["velocity"] + 6 or nxt_dur <= 0.14)
+                gap <= 0.08
+                and nxt["velocity"] <= cur["velocity"] + 2
+                and (nxt_dur <= 0.20 or gap <= 0.0)
             )
             if is_tail_continuation:
                 cur["end"] = max(cur["end"], nxt["end"])
@@ -552,10 +562,9 @@ def _run_transcription_pipeline(
     pedal_intervals: list[tuple[float, float]] = []
     audio_dur = float(len(y)) / float(sr) if sr else 0.0
 
-    # Keep quiet inner voicings, grace notes, and cluster chord tones intact.
-    # Only drop truly inaudible ghost blips in full-band/full-mix modes.
-    min_vel = 1 if song_type == "solo_piano" else 10
-    min_dur = 0.02 if song_type == "solo_piano" else 0.035
+    # Filter phantom resonance/bleed blips while keeping soft inner voicings & grace notes intact.
+    min_vel = 14 if song_type == "solo_piano" else 20
+    min_dur = 0.04 if song_type == "solo_piano" else 0.05
 
     for inst in pm.instruments:
         if inst.is_drum:
@@ -698,7 +707,7 @@ def fastapi_app():
         return {
             "ok": True,
             "engine": "transkun-v2",
-            "version": 6,
+            "version": 7,
             "asyncJobs": True,
             "modes": ["full_band", "full_mix", "solo_piano"],
         }

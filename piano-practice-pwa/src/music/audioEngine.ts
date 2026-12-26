@@ -41,8 +41,11 @@ const SALAMANDER_SAMPLES: ReadonlyArray<{ midi: number; file: string }> = [
 ];
 
 interface ActiveVoice {
-  stopAt: (when: number) => void;
+  stopAt: (when: number, timeConst?: number) => void;
   midi: number;
+  startAt: number;
+  endAt: number;
+  peak: number;
 }
 
 /**
@@ -50,7 +53,9 @@ interface ActiveVoice {
  * - 30 real acoustic grand piano samples (A0–C8) loaded lazily & cached in memory
  * - Gentle stereo concert-hall impulse reverb
  * - Velocity-sensitive gain + dynamic brightness filter
- * - Smooth damper-off release & same-pitch re-articulation (no muddiness)
+ * - Hardware-clock (`startAtSec`) scheduling for jitter-free chord & rhythm timing
+ * - Smart voice stealing that protects sustained bass/chord tones
+ * - Smooth damper-off release & same-pitch re-articulation
  * - Automatic warm multi-harmonic fallback if offline or before samples finish loading
  */
 class WebAudioEngine {
@@ -74,13 +79,13 @@ class WebAudioEngine {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
 
-      // Gentle master dynamics so loud chords never clip on phone speakers
+      // Gentle master dynamics so loud chords never clip without pumping piano dynamics
       this.compressor = this.ctx.createDynamicsCompressor();
-      this.compressor.threshold.value = -10;
-      this.compressor.knee.value = 18;
-      this.compressor.ratio.value = 3.5;
-      this.compressor.attack.value = 0.004;
-      this.compressor.release.value = 0.14;
+      this.compressor.threshold.value = -6;
+      this.compressor.knee.value = 24;
+      this.compressor.ratio.value = 2.5;
+      this.compressor.attack.value = 0.008;
+      this.compressor.release.value = 0.18;
 
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = 0.92;
@@ -89,10 +94,10 @@ class WebAudioEngine {
       this.dryGain.gain.value = 0.88;
 
       this.reverbGain = this.ctx.createGain();
-      this.reverbGain.gain.value = 0.22;
+      this.reverbGain.gain.value = 0.24;
 
       this.reverbNode = this.ctx.createConvolver();
-      this.reverbNode.buffer = this.createHallImpulse(this.ctx, 1.9, 2.6);
+      this.reverbNode.buffer = this.createHallImpulse(this.ctx, 2.1, 2.5);
 
       this.dryGain.connect(this.compressor);
       this.reverbNode.connect(this.reverbGain);
@@ -197,34 +202,72 @@ class WebAudioEngine {
   public stopAllVoices(): void {
     const now = this.ctx?.currentTime ?? 0;
     for (const v of this.activeVoices) {
-      v.stopAt(now);
+      v.stopAt(now, 0.03);
     }
     this.activeVoices = [];
   }
 
   /**
-   * Play a grand piano note with realistic velocity, sustain-pedal duration, and damper release.
+   * Steal the least musically important voice when polyphony reaches cap:
+   * protect sustained bass/chord roots and prefer voices nearest completion.
    */
-  public playPianoNote(midi: number, durationSec: number, velocity = 90, gainScale = 0.85): void {
+  private stealOneVoice(when: number): void {
+    if (this.activeVoices.length === 0) return;
+    let victimIdx = 0;
+    let bestVictimScore = -Infinity;
+    for (let i = 0; i < this.activeVoices.length; i++) {
+      const v = this.activeVoices[i];
+      const remaining = Math.max(0, v.endAt - when);
+      const age = Math.max(0, when - v.startAt);
+      // Prefer voices that are nearly finished, quiet, high-register, and old
+      const bassProtection = v.midi < 55 && remaining > 0.35 ? -8.0 : 0.0;
+      const score = age * 0.5 - remaining * 2.2 - v.peak * 1.5 + (v.midi >= 72 ? 0.6 : 0) + bassProtection;
+      if (score > bestVictimScore) {
+        bestVictimScore = score;
+        victimIdx = i;
+      }
+    }
+    const [victim] = this.activeVoices.splice(victimIdx, 1);
+    victim?.stopAt(when, 0.06);
+  }
+
+  /**
+   * Play a grand piano note with realistic velocity, sustain-pedal duration,
+   * damper release, and optional sample-accurate `startAtSec` on AudioContext time.
+   */
+  public playPianoNote(
+    midi: number,
+    durationSec: number,
+    velocity = 90,
+    gainScale = 0.85,
+    startAtSec?: number,
+    pedalHeld = false
+  ): void {
     if (gainScale <= 0.001) return;
     const ctx = this.ensureContext();
     const now = ctx.currentTime;
-    const vel = Math.max(0.12, Math.min(1, velocity / 127));
-    // Natural acoustic decay curve + sustain duration
-    const dur = Math.max(0.14, Math.min(8.5, durationSec));
-    const releaseSec = Math.min(0.45, Math.max(0.18, 0.16 + (midi < 52 ? 0.18 : 0.06)));
+    const start = startAtSec !== undefined ? Math.max(now, startAtSec) : now;
+    // Lift very low transcribed velocities gently so quiet inner chord voices don't get ghosted
+    const rawVel = Math.max(0.18, Math.min(1, velocity / 127));
+    const vel = Math.pow(rawVel, 0.88);
+    // Natural acoustic decay curve + sustain duration (up to 12s for pedaled chords)
+    const dur = Math.max(0.09, Math.min(12.0, durationSec));
+    const releaseSec = Math.min(
+      0.7,
+      Math.max(0.24, (midi < 48 ? 0.52 : midi < 64 ? 0.38 : 0.26) + (pedalHeld ? 0.14 : 0))
+    );
 
-    // Slightly re-articulate if the exact same pitch is already ringing
+    // Smoothly re-articulate if the exact same pitch is already ringing
     for (let i = this.activeVoices.length - 1; i >= 0; i--) {
-      if (this.activeVoices[i].midi === midi) {
-        this.activeVoices[i].stopAt(now);
+      const existing = this.activeVoices[i];
+      if (existing.midi === midi && existing.startAt <= start + 0.005) {
+        existing.stopAt(start, pedalHeld ? 0.055 : 0.03);
         this.activeVoices.splice(i, 1);
       }
     }
-    // Keep voice count safe on mobile browsers
-    if (this.activeVoices.length > 48) {
-      const oldest = this.activeVoices.shift();
-      oldest?.stopAt(now);
+    // High polyphony budget so pedaled chords + arpeggios never choke chord roots
+    if (this.activeVoices.length >= 96) {
+      this.stealOneVoice(start);
     }
 
     const closest = this.findClosestSample(midi);
@@ -233,33 +276,38 @@ class WebAudioEngine {
       src.buffer = closest.buffer;
       src.playbackRate.value = Math.pow(2, (midi - closest.sampleMidi) / 12);
 
-      // Gentle velocity-dependent tone warmth
+      // Gentle velocity-dependent tone warmth (keeps inner chord notes clear & present)
       const filter = ctx.createBiquadFilter();
       filter.type = 'lowpass';
-      filter.frequency.value = Math.min(16000, 1400 + Math.pow(vel, 1.4) * 11500);
+      filter.frequency.value = Math.min(16500, 2200 + Math.pow(vel, 1.15) * 11800);
 
       const env = ctx.createGain();
-      const peak = Math.pow(vel, 1.15) * gainScale * 0.92;
-      env.gain.setValueAtTime(peak, now);
-      // Hold at natural sample decay during note/pedal sustain, then smoothly damp on release
-      env.gain.setValueAtTime(peak, now + dur);
-      env.gain.exponentialRampToValueAtTime(0.0001, now + dur + releaseSec);
+      const peak = vel * gainScale * 0.9;
+      env.gain.setValueAtTime(peak, start);
+      // Let the acoustic Salamander sample decay naturally during key/pedal sustain, then smoothly damp
+      env.gain.setValueAtTime(peak, start + dur);
+      env.gain.exponentialRampToValueAtTime(0.0001, start + dur + releaseSec);
 
       src.connect(filter);
       filter.connect(env);
       env.connect(this.dryGain!);
       env.connect(this.reverbNode!);
 
-      src.start(now);
-      src.stop(now + dur + releaseSec + 0.05);
+      src.start(start);
+      src.stop(start + dur + releaseSec + 0.08);
 
       const voice: ActiveVoice = {
         midi,
-        stopAt: (when: number) => {
+        startAt: start,
+        endAt: start + dur,
+        peak,
+        stopAt: (when: number, timeConst = 0.04) => {
           try {
-            env.gain.cancelScheduledValues(when);
-            env.gain.setTargetAtTime(0.0001, when, 0.045);
-            src.stop(when + 0.16);
+            const safeWhen = Math.max(ctx.currentTime, when);
+            env.gain.cancelScheduledValues(safeWhen);
+            env.gain.setValueAtTime(Math.max(0.0001, Math.min(peak, env.gain.value || peak)), safeWhen);
+            env.gain.exponentialRampToValueAtTime(0.0001, safeWhen + Math.max(0.02, timeConst * 2.5));
+            src.stop(safeWhen + Math.max(0.03, timeConst * 2.8) + 0.02);
           } catch {
             // Already stopped
           }
@@ -274,7 +322,7 @@ class WebAudioEngine {
     }
 
     // Fallback: warmer multi-partial acoustic-style voice while samples finish loading
-    this.playWarmFallbackNote(midi, dur, vel, gainScale, releaseSec);
+    this.playWarmFallbackNote(midi, dur, vel, gainScale, releaseSec, start);
   }
 
   private playWarmFallbackNote(
@@ -282,10 +330,12 @@ class WebAudioEngine {
     dur: number,
     vel: number,
     gainScale: number,
-    releaseSec: number
+    releaseSec: number,
+    startAtSec?: number
   ): void {
     const ctx = this.ctx!;
     const now = ctx.currentTime;
+    const start = startAtSec !== undefined ? Math.max(now, startAtSec) : now;
     const freq = midiToFreq(midi);
 
     const osc1 = ctx.createOscillator();
@@ -294,9 +344,9 @@ class WebAudioEngine {
     osc1.type = 'triangle';
     osc2.type = 'sine';
     osc3.type = 'sine';
-    osc1.frequency.setValueAtTime(freq, now);
-    osc2.frequency.setValueAtTime(freq * 2, now);
-    osc3.frequency.setValueAtTime(freq * 3, now);
+    osc1.frequency.setValueAtTime(freq, start);
+    osc2.frequency.setValueAtTime(freq * 2, start);
+    osc3.frequency.setValueAtTime(freq * 3, start);
     osc2.detune.value = 1.8;
 
     const g2 = ctx.createGain();
@@ -306,16 +356,16 @@ class WebAudioEngine {
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(Math.min(4800, freq * (3.2 + vel * 3.5)), now);
-    filter.frequency.exponentialRampToValueAtTime(Math.max(320, freq * 1.6), now + Math.min(dur, 1.4));
+    filter.frequency.setValueAtTime(Math.min(5200, freq * (3.2 + vel * 3.5)), start);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(360, freq * 1.6), start + Math.min(dur, 1.8));
 
     const env = ctx.createGain();
     const peak = 0.24 * vel * gainScale;
-    env.gain.setValueAtTime(0.0001, now);
-    env.gain.linearRampToValueAtTime(peak, now + 0.008);
-    env.gain.exponentialRampToValueAtTime(peak * 0.45, now + 0.16);
-    env.gain.setValueAtTime(Math.max(0.0002, peak * 0.25), now + Math.min(dur, 2.5));
-    env.gain.exponentialRampToValueAtTime(0.0001, now + dur + releaseSec);
+    env.gain.setValueAtTime(0.0001, start);
+    env.gain.linearRampToValueAtTime(peak, start + 0.008);
+    env.gain.exponentialRampToValueAtTime(peak * 0.45, start + 0.16);
+    env.gain.setValueAtTime(Math.max(0.0002, peak * 0.25), start + Math.min(dur, 3.0));
+    env.gain.exponentialRampToValueAtTime(0.0001, start + dur + releaseSec);
 
     osc1.connect(filter);
     osc2.connect(g2);
@@ -326,68 +376,76 @@ class WebAudioEngine {
     env.connect(this.dryGain!);
     env.connect(this.reverbNode!);
 
-    osc1.start(now);
-    osc2.start(now);
-    osc3.start(now);
-    osc1.stop(now + dur + releaseSec + 0.05);
-    osc2.stop(now + dur + releaseSec + 0.05);
-    osc3.stop(now + dur + releaseSec + 0.05);
+    osc1.start(start);
+    osc2.start(start);
+    osc3.start(start);
+    osc1.stop(start + dur + releaseSec + 0.06);
+    osc2.stop(start + dur + releaseSec + 0.06);
+    osc3.stop(start + dur + releaseSec + 0.06);
   }
 
-  public playBandPad(rootMidi: number, chordPcs: number[], durationSec: number, gainScale = 0.5): void {
+  public playBandPad(
+    rootMidi: number,
+    chordPcs: number[],
+    durationSec: number,
+    gainScale = 0.5,
+    startAtSec?: number
+  ): void {
     if (gainScale <= 0.001) return;
     const ctx = this.ensureContext();
     const now = ctx.currentTime;
-    const dur = Math.max(0.25, Math.min(6, durationSec));
+    const start = startAtSec !== undefined ? Math.max(now, startAtSec) : now;
+    const dur = Math.max(0.25, Math.min(8, durationSec));
 
     // Soft bass + warm pad chord
     const bassOsc = ctx.createOscillator();
     const bassEnv = ctx.createGain();
     bassOsc.type = 'sine';
-    bassOsc.frequency.setValueAtTime(midiToFreq(rootMidi), now);
-    bassEnv.gain.setValueAtTime(0.0001, now);
-    bassEnv.gain.linearRampToValueAtTime(0.16 * gainScale, now + 0.03);
-    bassEnv.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.14);
+    bassOsc.frequency.setValueAtTime(midiToFreq(rootMidi), start);
+    bassEnv.gain.setValueAtTime(0.0001, start);
+    bassEnv.gain.linearRampToValueAtTime(0.16 * gainScale, start + 0.03);
+    bassEnv.gain.exponentialRampToValueAtTime(0.0001, start + dur + 0.16);
     bassOsc.connect(bassEnv);
     bassEnv.connect(this.dryGain!);
-    bassOsc.start(now);
-    bassOsc.stop(now + dur + 0.18);
+    bassOsc.start(start);
+    bassOsc.stop(start + dur + 0.2);
 
     const padFilter = ctx.createBiquadFilter();
     padFilter.type = 'lowpass';
     padFilter.frequency.value = 950;
     const padEnv = ctx.createGain();
-    padEnv.gain.setValueAtTime(0.0001, now);
-    padEnv.gain.linearRampToValueAtTime(0.04 * gainScale, now + 0.14);
-    padEnv.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.22);
+    padEnv.gain.setValueAtTime(0.0001, start);
+    padEnv.gain.linearRampToValueAtTime(0.04 * gainScale, start + 0.14);
+    padEnv.gain.exponentialRampToValueAtTime(0.0001, start + dur + 0.22);
     padFilter.connect(padEnv);
     padEnv.connect(this.reverbNode!);
 
     for (const pc of chordPcs.slice(0, 4)) {
       const osc = ctx.createOscillator();
       osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(midiToFreq(48 + pc), now);
+      osc.frequency.setValueAtTime(midiToFreq(48 + pc), start);
       osc.connect(padFilter);
-      osc.start(now);
-      osc.stop(now + dur + 0.26);
+      osc.start(start);
+      osc.stop(start + dur + 0.26);
     }
   }
 
-  public playMetronomeClick(isDownbeat: boolean, gainScale = 0.45): void {
+  public playMetronomeClick(isDownbeat: boolean, gainScale = 0.45, startAtSec?: number): void {
     if (gainScale <= 0.001) return;
     const ctx = this.ensureContext();
     const now = ctx.currentTime;
+    const start = startAtSec !== undefined ? Math.max(now, startAtSec) : now;
     const osc = ctx.createOscillator();
     const env = ctx.createGain();
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(isDownbeat ? 1180 : 840, now);
-    env.gain.setValueAtTime(0.0001, now);
-    env.gain.linearRampToValueAtTime((isDownbeat ? 0.26 : 0.16) * gainScale, now + 0.003);
-    env.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
+    osc.frequency.setValueAtTime(isDownbeat ? 1180 : 840, start);
+    env.gain.setValueAtTime(0.0001, start);
+    env.gain.linearRampToValueAtTime((isDownbeat ? 0.26 : 0.16) * gainScale, start + 0.003);
+    env.gain.exponentialRampToValueAtTime(0.0001, start + 0.05);
     osc.connect(env);
     env.connect(this.dryGain!);
-    osc.start(now);
-    osc.stop(now + 0.06);
+    osc.start(start);
+    osc.stop(start + 0.06);
   }
 }
 
