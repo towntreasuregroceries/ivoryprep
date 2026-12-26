@@ -990,11 +990,17 @@ def _normalize_for_transkun(src: Path, dst: Path, gentle_level: bool = False) ->
         "44100",
         "-ac",
         "2",
-        "-sample_fmt",
-        "flt",
+        "-c:a",
+        "pcm_f32le",
         str(tmp_wav),
     ]
-    subprocess.run(cmd, check=True)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        raise RuntimeError(
+            f"ffmpeg resampling failed (exit {res.returncode})"
+            + (f": {err[-300:]}" if err else ".")
+        )
 
     try:
         audio, sr = sf.read(str(tmp_wav), dtype="float32", always_2d=True)
@@ -1008,7 +1014,8 @@ def _normalize_for_transkun(src: Path, dst: Path, gentle_level: bool = False) ->
                 # Slow 2s-block RMS curve smoothed across ~12s (zero reverb-tail pumping)
                 block = max(1, int(sr * 2.0))
                 n_blocks = int(math.ceil(len(mono) / block))
-                padded = np.pad(mono, (0, n_blocks * block - len(mono)))
+                pad_len = n_blocks * block - len(mono)
+                padded = np.pad(mono, (0, pad_len))
                 block_rms = np.sqrt(np.mean(padded.reshape(n_blocks, block) ** 2, axis=1))
                 active_mask = block_rms > 1e-3
                 if np.any(active_mask):
@@ -1017,11 +1024,17 @@ def _normalize_for_transkun(src: Path, dst: Path, gentle_level: bool = False) ->
                     ref_rms = np.where(active_mask, block_rms, float(np.median(block_rms[active_mask])))
                     smooth_rms = np.convolve(np.pad(ref_rms, 2, mode="edge"), kernel, mode="valid")
                     desired_gain = np.clip(target_rms / np.maximum(smooth_rms, 1e-4), 0.35, min(max_gain, 10.0 ** (10.0 / 20.0)))
-                    # Limit local boost against neighbor block peaks so transitions never clip
-                    block_peak = np.max(np.abs(padded.reshape(n_blocks, block)), axis=1)
+                    # Limit local boost against true stereo neighbor peaks so transitions never clip
+                    stereo_peak = np.max(np.abs(audio), axis=1)
+                    padded_peak = np.pad(stereo_peak, (0, pad_len))
+                    block_peak = np.max(padded_peak.reshape(n_blocks, block), axis=1)
                     peak_pad = np.pad(block_peak, 1, mode="edge")
                     neighbor_peak = np.maximum(np.maximum(peak_pad[:-2], block_peak), peak_pad[2:])
-                    safe_peak_gain = np.where(neighbor_peak > 1e-4, peak_ceiling / neighbor_peak, desired_gain)
+                    safe_peak_gain = np.where(
+                        neighbor_peak > 1e-4,
+                        peak_ceiling / np.maximum(neighbor_peak, 1e-4),
+                        desired_gain,
+                    )
                     # Blend conservatively: keep global dynamics natural while lifting quiet sections
                     block_gains = np.minimum(desired_gain, safe_peak_gain)
                     centers = np.minimum(len(mono) - 1, (np.arange(n_blocks) * block) + block // 2)
@@ -1589,7 +1602,7 @@ def fastapi_app():
             "ok": True,
             "engine": "transkun-v2-aug" if v2_aug_ready else "transkun-v2",
             "v2AugLoaded": v2_aug_ready,
-            "version": 11,
+            "version": 12,
             "asyncJobs": True,
             "asyncYouTube": True,
             "exactBeatMap": True,
