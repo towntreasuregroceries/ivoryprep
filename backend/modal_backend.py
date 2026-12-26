@@ -7,7 +7,7 @@ paste a YouTube link or upload an MP3 inside IvoryPrep.
 
 Endpoints:
   GET  /health           -> {"ok": true, "engine": "transkun-v2"}
-  POST /transcribe       -> JSON {"url": "...", "song_type": "solo_piano" | "full_band"}
+  POST /transcribe       -> JSON {"url": "...", "song_type": "full_band" | "full_mix" | "solo_piano"}
   POST /transcribe-file  -> multipart/form-data (file + optional song_type)
 
 Deploy:
@@ -81,8 +81,8 @@ def _split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
                 "id": f"n-{i}",
                 "pitch": int(p),
                 "startBeat": round(float(rn["startBeat"]), 4),
-                "durationBeats": round(max(0.12, float(rn["durationBeats"])), 4),
-                "sustainBeats": round(max(0.12, float(rn.get("sustainBeats", rn["durationBeats"]))), 4),
+                "durationBeats": round(max(0.08, float(rn["durationBeats"])), 4),
+                "sustainBeats": round(max(0.08, float(rn.get("sustainBeats", rn["durationBeats"]))), 4),
                 "velocity": int(rn["velocity"]),
                 "hand": hand,
             }
@@ -183,6 +183,74 @@ def _infer_bar_chords(notes: list[dict], total_beats: int, beats_per_bar: int = 
     return chords
 
 
+def _normalize_for_transkun(src: Path, dst: Path, gentle_level: bool = True) -> Path:
+    """Convert any audio to clean 44.1kHz stereo WAV with transient-safe leveling.
+
+    A 15ms compressor attack keeps piano hammer transients sharp while gently
+    lifting quiet inner voicings inside dense cluster chords so Transkun V2
+    captures them instead of dropping them.
+    """
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src)]
+    if gentle_level:
+        cmd.extend([
+            "-af",
+            "acompressor=threshold=-24dB:ratio=2.0:attack=15:release=180:makeup=2.5dB,"
+            "alimiter=limit=0.92:level=disabled",
+        ])
+    cmd.extend(["-ar", "44100", "-ac", "2", "-sample_fmt", "s16", str(dst)])
+    subprocess.run(cmd, check=True)
+    return dst
+
+
+def _build_harmonic_mix(stem_dir: Path, out_wav: Path) -> Path | None:
+    """Blend htdemucs_6s harmonic stems (piano + other + bass) into one WAV.
+
+    htdemucs_6s frequently ducks or misroutes keys, Rhodes, organ, and synth
+    chords into ``other.wav`` during full-band sections. Blending ``piano``
+    (boosted) with ``other`` and light ``bass`` removes drums and lead vocals
+    without ever muting full-band chord/melody sections.
+    """
+    weighted_stems: list[tuple[Path, float]] = []
+    for name, gain in (("piano.wav", 1.25), ("other.wav", 0.75), ("bass.wav", 0.35)):
+        p = stem_dir / name
+        if p.exists():
+            weighted_stems.append((p, gain))
+
+    if not weighted_stems:
+        return None
+    if len(weighted_stems) == 1:
+        return weighted_stems[0][0]
+
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    filter_parts: list[str] = []
+    mix_inputs: list[str] = []
+    for idx, (stem_path, gain) in enumerate(weighted_stems):
+        cmd.extend(["-i", str(stem_path)])
+        label = f"[s{idx}]"
+        filter_parts.append(f"[{idx}:a]volume={gain}{label}")
+        mix_inputs.append(label)
+
+    filter_complex = ";".join(filter_parts) + (
+        f";{''.join(mix_inputs)}amix=inputs={len(weighted_stems)}:normalize=0:dropout_transition=0,"
+        "alimiter=limit=0.95:level=disabled[out]"
+    )
+    cmd.extend([
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[out]",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-sample_fmt",
+        "s16",
+        str(out_wav),
+    ])
+    subprocess.run(cmd, check=True)
+    return out_wav
+
+
 def _separate_full_band(audio_path: Path, work_dir: Path, device_flag: str = "cpu") -> tuple[Path, Path | None]:
     sep_root = work_dir / "stems"
     sep_root.mkdir(parents=True, exist_ok=True)
@@ -221,8 +289,12 @@ def _separate_full_band(audio_path: Path, work_dir: Path, device_flag: str = "cp
     )
     stem_dir = sep_root / "htdemucs_6s" / norm_wav.stem
     piano_wav = stem_dir / "piano.wav"
+    piano_mp3 = _to_mp3(piano_wav, work_dir / "isolated_piano.mp3", "128k") if piano_wav.exists() else None
+
+    harmonic_wav = _build_harmonic_mix(stem_dir, work_dir / "harmonic_mix.wav")
+    if harmonic_wav is not None:
+        return harmonic_wav, piano_mp3
     if piano_wav.exists():
-        piano_mp3 = _to_mp3(piano_wav, work_dir / "isolated_piano.mp3", "128k")
         return piano_wav, piano_mp3
     return norm_wav, None
 
@@ -231,7 +303,7 @@ def _run_transcription_pipeline(
     audio_path: Path,
     title: str,
     work_dir: Path,
-    song_type: Literal["solo_piano", "full_band"] = "solo_piano",
+    song_type: Literal["solo_piano", "full_band", "full_mix"] = "full_band",
 ) -> dict:
     import librosa
     import pretty_midi
@@ -245,9 +317,12 @@ def _run_transcription_pipeline(
 
     piano_mp3: Path | None = None
     if song_type == "full_band":
-        tx_wav, piano_mp3 = _separate_full_band(audio_path, work_dir, device_flag)
+        raw_tx_wav, piano_mp3 = _separate_full_band(audio_path, work_dir, device_flag)
     else:
-        tx_wav = audio_path
+        raw_tx_wav = audio_path
+
+    # Always feed Transkun V2 a clean, transient-safe 44.1kHz stereo PCM WAV
+    tx_wav = _normalize_for_transkun(raw_tx_wav, work_dir / "tx_input_44k.wav", gentle_level=True)
 
     mid_path = work_dir / f"{slug}.mid"
     subprocess.run(
@@ -265,9 +340,10 @@ def _run_transcription_pipeline(
     pedal_intervals: list[tuple[float, float]] = []
     audio_dur = float(len(y)) / float(sr) if sr else 0.0
 
-    # Filter faint/ultra-short bleed hallucinations from separated full-band stems
-    min_vel = 22 if song_type == "full_band" else 1
-    min_dur = 0.08 if song_type == "full_band" else 0.04
+    # Keep quiet inner voicings, grace notes, and cluster chord tones intact.
+    # Only drop truly inaudible ghost blips in full-band/full-mix modes.
+    min_vel = 1 if song_type == "solo_piano" else 8
+    min_dur = 0.02 if song_type == "solo_piano" else 0.03
 
     for inst in pm.instruments:
         if inst.is_drum:
@@ -284,7 +360,7 @@ def _run_transcription_pipeline(
                 {
                     "pitch": int(n.pitch),
                     "start": float(n.start),
-                    "end": max(float(n.start) + 0.05, float(n.end)),
+                    "end": max(float(n.start) + 0.04, float(n.end)),
                     "velocity": vel,
                 }
             )
@@ -294,7 +370,7 @@ def _run_transcription_pipeline(
     raw_notes: list[dict] = []
     for rn in raw_notes_sec:
         s_beat = rn["start"] * bpm / 60.0
-        d_beat = max(0.12, (rn["end"] - rn["start"]) * bpm / 60.0)
+        d_beat = max(0.08, (rn["end"] - rn["start"]) * bpm / 60.0)
         sus_beat = max(d_beat, (rn.get("sustain_end", rn["end"]) - rn["start"]) * bpm / 60.0)
         raw_notes.append(
             {
@@ -364,7 +440,7 @@ def _run_transcription_pipeline(
 def transcribe_audio_worker(
     audio_bytes: bytes,
     filename: str,
-    song_type: Literal["solo_piano", "full_band"] = "full_band",
+    song_type: Literal["solo_piano", "full_band", "full_mix"] = "full_band",
 ) -> dict:
     work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_job_"))
     try:
@@ -401,16 +477,22 @@ def fastapi_app():
 
     class TranscribeRequest(BaseModel):
         url: str
-        song_type: Literal["solo_piano", "full_band"] = "solo_piano"
+        song_type: Literal["solo_piano", "full_band", "full_mix"] = "solo_piano"
 
     @web_app.get("/health")
     def health():
-        return {"ok": True, "engine": "transkun-v2", "version": 3, "asyncJobs": True}
+        return {
+            "ok": True,
+            "engine": "transkun-v2",
+            "version": 4,
+            "asyncJobs": True,
+            "modes": ["full_band", "full_mix", "solo_piano"],
+        }
 
     @web_app.post("/transcribe-file-async")
     async def transcribe_file_async(
         file: UploadFile = File(...),
-        song_type: Literal["solo_piano", "full_band"] = Form("full_band"),
+        song_type: Literal["solo_piano", "full_band", "full_mix"] = Form("full_band"),
     ):
         data = await file.read()
         if not data:
@@ -499,7 +581,7 @@ def fastapi_app():
     @web_app.post("/transcribe-file")
     async def transcribe_file(
         file: UploadFile = File(...),
-        song_type: Literal["solo_piano", "full_band"] = Form("solo_piano"),
+        song_type: Literal["solo_piano", "full_band", "full_mix"] = Form("solo_piano"),
     ):
         work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_file_"))
         try:

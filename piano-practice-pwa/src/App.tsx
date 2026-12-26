@@ -149,7 +149,7 @@ export function App() {
 
   // Live backend request progress
   const [txStatus, setTxStatus] = useState<string | null>(null);
-  const [songType, setSongType] = useState<'full_band' | 'solo_piano'>('full_band');
+  const [songType, setSongType] = useState<'full_band' | 'full_mix' | 'solo_piano'>('full_band');
 
   // YouTube immediate transcription state
   const [ytInput, setYtInput] = useState('');
@@ -569,8 +569,10 @@ export function App() {
       let consecutiveNetworkErrors = 0;
       const modeLabel =
         songType === 'full_band'
-          ? 'Isolating piano stem & transcribing'
-          : 'Transcribing solo piano';
+          ? 'Blending harmonic stems & transcribing'
+          : songType === 'full_mix'
+            ? 'Transcribing full mix'
+            : 'Transcribing solo piano';
 
       while (true) {
         const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
@@ -658,8 +660,10 @@ export function App() {
     setYtLoading(true);
     setTxStatus(
       songType === 'full_band'
-        ? 'Downloading, isolating piano stem & transcribing…'
-        : 'Downloading & running Transkun V2 transcription…'
+        ? 'Downloading, blending harmonic stems & transcribing…'
+        : songType === 'full_mix'
+          ? 'Downloading & transcribing full mix…'
+          : 'Downloading & running Transkun V2 transcription…'
     );
     try {
       const res = await fetch(`${apiBase}/transcribe`, {
@@ -1111,7 +1115,7 @@ export function App() {
               </button>
             </div>
 
-            {/* 1. Audio Source Type (Isolate Piano for Full Band vs Direct Solo Piano) */}
+            {/* 1. Audio Source Type */}
             <div className="segmented" style={{ marginBottom: 8, width: '100%' }} role="group" aria-label="Audio Source Type">
               <button
                 type="button"
@@ -1119,7 +1123,15 @@ export function App() {
                 style={{ flex: 1 }}
                 onClick={() => setSongType('full_band')}
               >
-                Full Band (Isolate Piano)
+                Full Band
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${songType === 'full_mix' ? 'active' : ''}`}
+                style={{ flex: 1 }}
+                onClick={() => setSongType('full_mix')}
+              >
+                Full Mix
               </button>
               <button
                 type="button"
@@ -1127,7 +1139,7 @@ export function App() {
                 style={{ flex: 1 }}
                 onClick={() => setSongType('solo_piano')}
               >
-                Solo Piano Only
+                Solo Piano
               </button>
             </div>
 
@@ -1138,8 +1150,10 @@ export function App() {
                 <strong>{ytLoading ? 'Transcribing…' : 'Upload MP3 / Audio to Transcribe'}</strong>
                 <span>
                   {songType === 'full_band'
-                    ? 'Separates piano stem (htdemucs_6s) then runs Transkun V2 for clean chords.'
-                    : 'Runs Transkun V2 directly on solo piano audio (fastest & purest).'}
+                    ? 'Removes drums/vocals while keeping piano + keys/other + bass so full-band sections are transcribed.'
+                    : songType === 'full_mix'
+                      ? 'Transcribes the entire song directly with zero stem cuts (fastest; catches every chord section).'
+                      : '44.1kHz normalized solo piano with gentle leveling to keep inner voicings & cluster chords.'}
                 </span>
               </div>
               <input
