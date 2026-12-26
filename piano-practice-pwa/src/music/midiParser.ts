@@ -164,10 +164,10 @@ export async function parseMidiFile(file: File): Promise<SongData> {
     rawPedalCcs.reduce((acc, c) => Math.max(acc, c.tick), 0)
   );
 
-  // Convert CC64 events into merged pedal intervals (bridging micro-flutter dips <= 60ms)
+  // Convert CC64 events into crisp pedal intervals (only 15ms glitch debounce)
   rawPedalCcs.sort((a, b) => a.tick - b.tick);
-  const bridgeBeats = (0.06 * bpm) / 60;
-  const minPedalBeats = (0.03 * bpm) / 60;
+  const bridgeBeats = (0.015 * bpm) / 60;
+  const minPedalBeats = (0.02 * bpm) / 60;
   const rawIntervals: PedalEvent[] = [];
   let downBeat: number | null = null;
   for (const cc of rawPedalCcs) {
@@ -205,7 +205,7 @@ export async function parseMidiFile(file: File): Promise<SongData> {
   let rollingCenter = 60;
   const notes: NoteEvent[] = rawNotes.map((rn, idx) => {
     const startBeat = rn.startTick / ticksPerBeat;
-    const durationBeats = Math.max(0.08, (rn.endTick - rn.startTick) / ticksPerBeat);
+    const durationBeats = Math.max(0.03, (rn.endTick - rn.startTick) / ticksPerBeat);
     let hand: Hand = rn.pitch < rollingCenter ? 'L' : 'R';
     if (rn.pitch <= 52) hand = 'L';
     else if (rn.pitch >= 67) hand = 'R';
@@ -222,8 +222,28 @@ export async function parseMidiFile(file: File): Promise<SongData> {
     };
   });
 
-  // Apply CC64 sustain pedal extension with small catch window & same-pitch re-articulation
-  const catchBeats = (0.06 * bpm) / 60;
+  // Tag short ornamental grace notes (15–55ms) resolving rapidly into a nearby pitch
+  const secPerBeat = 60 / Math.max(1, bpm);
+  for (let i = 0; i < notes.length; i++) {
+    const n = notes[i];
+    const durSec = n.durationBeats * secPerBeat;
+    if (durSec < 0.015 || durSec > 0.055) continue;
+    for (let j = i + 1; j < Math.min(notes.length, i + 8); j++) {
+      const nxt = notes[j];
+      const gapSec = (nxt.startBeat - n.startBeat) * secPerBeat;
+      if (gapSec > 0.14) break;
+      if (gapSec < 0.012) continue;
+      const nxtDurSec = nxt.durationBeats * secPerBeat;
+      const dist = Math.abs(nxt.pitch - n.pitch);
+      if (dist >= 1 && dist <= 4 && nxtDurSec >= Math.max(durSec * 1.8, 0.09)) {
+        n.isGrace = true;
+        break;
+      }
+    }
+  }
+
+  // Apply CC64 sustain pedal extension with tight 25ms catch window & same-pitch re-articulation
+  const catchBeats = (0.025 * bpm) / 60;
   const reStrikeGuard = (0.015 * bpm) / 60;
   const maxSustainBeats = (12.0 * bpm) / 60;
   const byPitch = new Map<number, NoteEvent[]>();

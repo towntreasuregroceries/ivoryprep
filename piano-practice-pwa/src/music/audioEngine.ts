@@ -247,11 +247,11 @@ class WebAudioEngine {
     const ctx = this.ensureContext();
     const now = ctx.currentTime;
     const start = startAtSec !== undefined ? Math.max(now, startAtSec) : now;
-    // Lift very low transcribed velocities gently so quiet inner chord voices don't get ghosted
-    const rawVel = Math.max(0.18, Math.min(1, velocity / 127));
-    const vel = Math.pow(rawVel, 0.88);
+    // Preserve real expressive pp-to-ff playing dynamics without flattening quiet vs loud notes
+    const rawVel = Math.max(0.04, Math.min(1, velocity / 127));
+    const vel = Math.pow(rawVel, 1.25);
     // Natural acoustic decay curve + sustain duration (up to 12s for pedaled chords)
-    const dur = Math.max(0.09, Math.min(12.0, durationSec));
+    const dur = Math.max(0.06, Math.min(12.0, durationSec));
     const releaseSec = Math.min(
       0.7,
       Math.max(0.24, (midi < 48 ? 0.52 : midi < 64 ? 0.38 : 0.26) + (pedalHeld ? 0.14 : 0))
@@ -276,10 +276,10 @@ class WebAudioEngine {
       src.buffer = closest.buffer;
       src.playbackRate.value = Math.pow(2, (midi - closest.sampleMidi) / 12);
 
-      // Gentle velocity-dependent tone warmth (keeps inner chord notes clear & present)
+      // Wide velocity-dependent hammer brightness (soft notes stay warm, ff notes sparkle)
       const filter = ctx.createBiquadFilter();
       filter.type = 'lowpass';
-      filter.frequency.value = Math.min(16500, 2200 + Math.pow(vel, 1.15) * 11800);
+      filter.frequency.value = Math.min(16500, 900 + Math.pow(vel, 1.1) * 14500);
 
       const env = ctx.createGain();
       const peak = vel * gainScale * 0.9;

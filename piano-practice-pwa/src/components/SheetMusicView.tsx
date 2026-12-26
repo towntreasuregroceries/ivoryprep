@@ -31,7 +31,8 @@ const BASS_TOP_Y = 148;   // A3 (step 24)
 const BAR_WIDTH = 204;
 const CLEF_MARGIN = 104;
 const SVG_HEIGHT = 224;
-const QUANTIZE_GRID = 0.5; // Eighth-note visual grid (playback/roll keep raw human timing)
+const QUANTIZE_GRID = 0.25; // Sixteenth-note visual grid (preserves runs & inner entrances)
+const DYNAMIC_LABELS = ['pp', 'p', 'mp', 'mf', 'f', 'ff'] as const;
 
 function stepToTrebleY(step: number): number {
   return TREBLE_TOP_Y + (38 - step) * HALF_STEP;
@@ -78,20 +79,77 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
     }
   }, [playheadX]);
 
-  const { chordColumns, beamGroups } = useMemo(() => {
-    const mapped = song.notes.map((note) => {
+  const { chordColumns, beamGroups, graceRenderNotes, dynamicMarks } = useMemo(() => {
+    const secPerBeat = 60 / Math.max(1, song.bpm);
+    const mappedAll = song.notes.map((note) => {
       const pitch = note.pitch + transposeSemitones;
       const isTreble = note.hand === 'R' ? pitch >= 55 : pitch >= 62;
       const isActive =
-        currentBeat >= note.startBeat && currentBeat < note.startBeat + note.durationBeats;
+        currentBeat >= note.startBeat && currentBeat < note.startBeat + Math.max(0.08, note.durationBeats);
       const isMuted = note.hand === 'L' ? muteLH : muteRH;
+      const durSec = note.durationBeats * secPerBeat;
+      const isGrace = Boolean(note.isGrace) || (durSec >= 0.015 && durSec <= 0.055);
       const qBeat = snapBeat(note.startBeat);
-      return { note, pitch, isTreble, isActive, isMuted, qBeat };
+      return { note, pitch, isTreble, isActive, isMuted, isGrace, qBeat };
     });
 
-    type MappedNote = (typeof mapped)[number];
+    type MappedNote = (typeof mappedAll)[number];
 
-    // Group notes quantized to the same eighth-note slot on the same staff + hand
+    // Separate ornamental grace notes BEFORE quantization so they never crush into chord buckets
+    const graceNotesRaw = mappedAll.filter((m) => m.isGrace);
+    const mapped = mappedAll.filter((m) => !m.isGrace);
+
+    // Derive relative dynamic markings (pp..ff) from song-wide velocity percentiles per 2-bar phrase
+    const dynMarks: Array<{ key: string; x: number; label: string }> = [];
+    const velValues = mapped.map((m) => m.note.velocity).sort((a, b) => a - b);
+    if (velValues.length >= 6) {
+      const pVal = (pct: number) =>
+        velValues[Math.min(velValues.length - 1, Math.floor(pct * velValues.length))];
+      const thresholds = [pVal(0.14), pVal(0.30), pVal(0.50), pVal(0.70), pVal(0.86)];
+      const classify = (v: number): string => {
+        let idx = 0;
+        for (const t of thresholds) {
+          if (v > t) idx++;
+        }
+        return DYNAMIC_LABELS[idx];
+      };
+      const phraseBeats = beatsPerBar * 2;
+      let lastLabel = '';
+      for (let pb = 0; pb < song.totalBeats; pb += phraseBeats) {
+        const seg = mapped.filter(
+          (m) => m.note.startBeat >= pb && m.note.startBeat < pb + phraseBeats
+        );
+        if (seg.length === 0) continue;
+        // Median velocity of the phrase resists one stray loud bass hit
+        const sortedSeg = seg.map((m) => m.note.velocity).sort((a, b) => a - b);
+        const medV = sortedSeg[Math.floor(sortedSeg.length / 2)];
+        const label = classify(medV);
+        if (label !== lastLabel) {
+          dynMarks.push({ key: `dyn-${pb}`, x: beatToX(seg[0].qBeat) + 4, label });
+          lastLabel = label;
+        }
+      }
+    }
+
+    // Build miniature acciaccatura coordinates tucked cleanly left of each quantized beat
+    const graceRenderNotes = graceNotesRaw.map((g, idx) => {
+      const is8va = g.isTreble && g.pitch >= 84;
+      const displayPitch = is8va ? g.pitch - 12 : g.pitch;
+      const pos = midiToStaffPosition(displayPitch, targetKeyPc, song.keyMinor);
+      const y = g.isTreble ? stepToTrebleY(pos.step) : stepToBassY(pos.step);
+      const anchorX = beatToX(g.qBeat) + 14;
+      return {
+        key: `gr-${g.note.id}-${idx}`,
+        x: anchorX - 9.5,
+        y,
+        accidental: pos.accidental,
+        hand: g.note.hand,
+        isActive: g.isActive,
+        isMuted: g.isMuted,
+      };
+    });
+
+    // Group notes quantized to the same sixteenth-note slot on the same staff + hand
     const bucketMap = new Map<string, MappedNote[]>();
     for (const item of mapped) {
       const key = `${item.isTreble ? 'T' : 'B'}-${item.note.hand}-${item.qBeat.toFixed(2)}`;
@@ -336,7 +394,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
       flushRun(rIdx);
     }
 
-    return { chordColumns: cols, beamGroups: beams };
+    return { chordColumns: cols, beamGroups: beams, graceRenderNotes, dynamicMarks: dynMarks };
   }, [song, transposeSemitones, targetKeyPc, currentBeat, muteLH, muteRH, beatsPerBar]);
 
   const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
@@ -485,7 +543,24 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             );
           })}
 
-          {/* Beamed eighth-note connectors */}
+          {/* Expressive Dynamic Markings (pp–ff) between treble & bass staves */}
+          {dynamicMarks.map((dm) => (
+            <text
+              key={dm.key}
+              x={dm.x}
+              y={(TREBLE_TOP_Y + 4 * LINE_GAP + BASS_TOP_Y) / 2 + 4}
+              fontSize={12.5}
+              fontFamily="Georgia, serif"
+              fontStyle="italic"
+              fontWeight={700}
+              fill="#3b352c"
+              opacity={0.85}
+            >
+              {dm.label}
+            </text>
+          ))}
+
+          {/* Beamed eighth/sixteenth-note connectors */}
           {beamGroups.map((beam) => (
             <line
               key={beam.key}
@@ -499,6 +574,46 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               opacity={beam.muted ? 0.4 : 0.95}
             />
           ))}
+
+          {/* Ornamental Grace Notes (miniature slashed acciaccaturas) */}
+          {graceRenderNotes.map((gn) => {
+            const gColor = gn.isMuted
+              ? '#b9b2a5'
+              : gn.hand === 'R'
+                ? gn.isActive
+                  ? '#0d9488'
+                  : '#115e59'
+                : gn.isActive
+                  ? '#d97706'
+                  : '#92400e';
+            const gx = gn.x;
+            const gy = gn.y;
+            return (
+              <g key={gn.key} opacity={gn.isMuted ? 0.4 : 0.92}>
+                {gn.accidental && (
+                  <text x={gx - 7.5} y={gy + 2.5} fontSize={8} fill={gColor} fontWeight={600}>
+                    {gn.accidental}
+                  </text>
+                )}
+                <line x1={gx + 2.6} x2={gx + 2.6} y1={gy} y2={gy - 13} stroke={gColor} strokeWidth={0.95} />
+                <line x1={gx - 0.5} x2={gx + 6} y1={gy - 5.5} y2={gy - 11.5} stroke={gColor} strokeWidth={0.95} />
+                <path
+                  d={`M ${gx + 2.6} ${gy - 13} Q ${gx + 6.5} ${gy - 10} ${gx + 5} ${gy - 6}`}
+                  fill="none"
+                  stroke={gColor}
+                  strokeWidth={0.95}
+                />
+                <ellipse
+                  cx={gx}
+                  cy={gy}
+                  rx={2.8}
+                  ry={2.1}
+                  transform={`rotate(-18 ${gx} ${gy})`}
+                  fill={gColor}
+                />
+              </g>
+            );
+          })}
 
           {/* Grouped Chord Columns */}
           {chordColumns.map((col) => {
@@ -514,6 +629,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             const isWhole = col.maxDuration >= 3.5;
             const isHollow = col.maxDuration >= 1.75;
             const isEighth = col.maxDuration < 0.72;
+            const isSixteenth = col.maxDuration < 0.36;
             const hasRightOffset = col.notes.some((n) => n.headOffsetX > 0);
             const hasLeftOffset = col.notes.some((n) => n.headOffsetX < 0);
 
@@ -556,7 +672,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                   />
                 )}
 
-                {/* Only draw an individual flag for un-beamed eighth notes */}
+                {/* Individual flag(s) for un-beamed eighth & sixteenth notes */}
                 {isEighth && !isWhole && !col.beamed && (
                   <path
                     d={
@@ -567,6 +683,19 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                     fill="none"
                     stroke={fill}
                     strokeWidth={1.35}
+                    strokeLinecap="round"
+                  />
+                )}
+                {isSixteenth && !isWhole && !col.beamed && (
+                  <path
+                    d={
+                      col.stemUp
+                        ? `M ${col.stemX} ${col.stemY2 + 5} Q ${col.stemX + 6.5} ${col.stemY2 + 10} ${col.stemX + 4} ${col.stemY2 + 16}`
+                        : `M ${col.stemX} ${col.stemY2 - 5} Q ${col.stemX + 6.5} ${col.stemY2 - 10} ${col.stemX + 4} ${col.stemY2 - 16}`
+                    }
+                    fill="none"
+                    stroke={fill}
+                    strokeWidth={1.25}
                     strokeLinecap="round"
                   />
                 )}

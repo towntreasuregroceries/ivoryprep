@@ -212,13 +212,14 @@ export function App() {
 
   const beatsToSec = useCallback((beat: number, bpm = songRef.current.bpm) => (beat / bpm) * 60, []);
 
-  // Precompute sorted playback notes with bridged CC64 sustain pedal extension & re-articulation
+  // Precompute sorted playback notes with crisp CC64 sustain handling (no double-extension)
   const playbackNotes = useMemo(() => {
     const rawPedals = [...(song.pedalEvents ?? [])].sort((a, b) => a.startBeat - b.startBeat);
     const mergedPedals: Array<{ startBeat: number; endBeat: number }> = [];
-    const bridgeGapBeats = (0.06 * song.bpm) / 60;
+    // Only debounce sensor glitches (<= 15ms) so rapid syncopated re-pedals stay clean
+    const bridgeGapBeats = (0.015 * song.bpm) / 60;
     for (const p of rawPedals) {
-      if (p.endBeat <= p.startBeat + 0.02) continue;
+      if (p.endBeat <= p.startBeat + 0.015) continue;
       if (mergedPedals.length > 0 && p.startBeat - mergedPedals[mergedPedals.length - 1].endBeat <= bridgeGapBeats) {
         mergedPedals[mergedPedals.length - 1].endBeat = Math.max(
           mergedPedals[mergedPedals.length - 1].endBeat,
@@ -237,8 +238,9 @@ export function App() {
         pedalHeld: false,
       }));
 
-    // Re-apply CC64 pedal intervals with a small catch window (fixes JSONs missing sustainBeats or slight offsets)
-    const catchBeats = (0.06 * song.bpm) / 60;
+    // Only extend via CC64 when the source model has NOT already pedal-extended note offsets
+    const alreadyExtended = Boolean(song.pedalExtended);
+    const catchBeats = (0.025 * song.bpm) / 60;
     const maxSustainBeats = (12.0 * song.bpm) / 60;
     const byPitch = new Map<number, typeof sorted>();
     for (const entry of sorted) {
@@ -253,11 +255,16 @@ export function App() {
         const keyEndBeat = entry.note.startBeat + entry.note.durationBeats;
         let susEnd = entry.note.startBeat + entry.effectiveSustainBeats;
         let pedalHeld = susEnd > keyEndBeat + 0.04;
-        for (const p of mergedPedals) {
-          if (p.startBeat <= susEnd + catchBeats && p.endBeat > susEnd) {
-            susEnd = p.endBeat;
-            pedalHeld = true;
+        if (!alreadyExtended) {
+          for (const p of mergedPedals) {
+            if (p.startBeat <= susEnd + catchBeats && p.endBeat > susEnd) {
+              susEnd = p.endBeat;
+              pedalHeld = true;
+            }
           }
+        } else if (!pedalHeld) {
+          // Still mark pedalHeld if note rings during an active pedal for damper-off release shading
+          pedalHeld = mergedPedals.some((p) => p.startBeat <= susEnd && p.endBeat >= susEnd - 0.04);
         }
         // Stop sustain cleanly just before the same pitch is struck again
         if (i + 1 < list.length) {
@@ -273,7 +280,7 @@ export function App() {
     }
 
     return sorted;
-  }, [song.notes, song.pedalEvents, song.bpm]);
+  }, [song.notes, song.pedalEvents, song.pedalExtended, song.bpm]);
 
   const playbackNotesRef = useRef(playbackNotes);
   playbackNotesRef.current = playbackNotes;

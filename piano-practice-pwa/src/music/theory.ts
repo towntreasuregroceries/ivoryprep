@@ -98,18 +98,25 @@ export function getChordTonePcs(chord: ChordEvent, semitones: number): number[] 
   const q = chord.quality.toLowerCase();
   let intervals = [0, 4, 7];
 
-  if (q.startsWith('dim7')) intervals = [0, 3, 6, 9];
+  if (q === 'dim7') intervals = [0, 3, 6, 9];
   else if (q.startsWith('m7b5') || q.startsWith('ø')) intervals = [0, 3, 6, 10];
   else if (q.startsWith('dim')) intervals = [0, 3, 6];
   else if (q.startsWith('aug')) intervals = [0, 4, 8];
+  else if (q === '7sus4') intervals = [0, 5, 7, 10];
   else if (q.startsWith('sus4')) intervals = [0, 5, 7];
   else if (q.startsWith('sus2')) intervals = [0, 2, 7];
+  else if (q === '6/9') intervals = [0, 4, 7, 9, 2];
   else if (q.startsWith('maj9')) intervals = [0, 4, 7, 11, 2];
   else if (q.startsWith('maj7')) intervals = [0, 4, 7, 11];
+  else if (q.startsWith('m11')) intervals = [0, 3, 7, 10, 2, 5];
   else if (q.startsWith('m9')) intervals = [0, 3, 7, 10, 2];
   else if (q.startsWith('m7')) intervals = [0, 3, 7, 10];
   else if (q.startsWith('m6')) intervals = [0, 3, 7, 9];
   else if (q.startsWith('m')) intervals = [0, 3, 7];
+  else if (q === '7b9') intervals = [0, 4, 7, 10, 1];
+  else if (q === '7#9') intervals = [0, 4, 7, 10, 3];
+  else if (q.startsWith('13')) intervals = [0, 4, 7, 10, 2, 9];
+  else if (q.startsWith('11')) intervals = [0, 4, 7, 10, 2, 5];
   else if (q.startsWith('9')) intervals = [0, 4, 7, 10, 2];
   else if (q.startsWith('7')) intervals = [0, 4, 7, 10];
   else if (q.startsWith('6')) intervals = [0, 4, 7, 9];

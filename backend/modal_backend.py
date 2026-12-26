@@ -17,11 +17,15 @@ Deploy:
 """
 
 import base64
+import json
 import math
+import os
 import re
 import shutil
 import subprocess
 import tempfile
+import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -111,22 +115,51 @@ def _split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
         else:
             hand = "L" if p < rolling_center else "R"
         rolling_center = rolling_center * 0.96 + max(54, min(66, p)) * 0.04
-        out.append(
-            {
-                "id": f"n-{i}",
-                "pitch": int(p),
-                "startBeat": round(float(rn["startBeat"]), 4),
-                "durationBeats": round(max(0.08, float(rn["durationBeats"])), 4),
-                "sustainBeats": round(max(0.08, float(rn.get("sustainBeats", rn["durationBeats"]))), 4),
-                "velocity": int(rn["velocity"]),
-                "hand": hand,
-            }
-        )
+        dur_b = round(max(0.03, float(rn["durationBeats"])), 4)
+        sus_b = round(max(dur_b, float(rn.get("sustainBeats", dur_b))), 4)
+        evt: dict = {
+            "id": f"n-{i}",
+            "pitch": int(p),
+            "startBeat": round(float(rn["startBeat"]), 4),
+            "durationBeats": dur_b,
+            "sustainBeats": sus_b,
+            "velocity": int(rn["velocity"]),
+            "hand": hand,
+        }
+        if rn.get("isGrace"):
+            evt["isGrace"] = True
+        out.append(evt)
     return out
 
 
+def _tag_grace_notes(raw_notes_sec: list[dict]) -> None:
+    """Flag short ornamental notes (15–55ms) resolving rapidly into a nearby pitch."""
+    raw_notes_sec.sort(key=lambda x: (x["start"], x["pitch"]))
+    n = len(raw_notes_sec)
+    for i, rn in enumerate(raw_notes_sec):
+        dur = rn["end"] - rn["start"]
+        if not (0.015 <= dur <= 0.055):
+            continue
+        for j in range(i + 1, min(n, i + 8)):
+            nxt = raw_notes_sec[j]
+            gap = nxt["start"] - rn["start"]
+            if gap > 0.14:
+                break
+            if gap < 0.012:
+                continue
+            nxt_dur = nxt["end"] - nxt["start"]
+            pitch_dist = abs(nxt["pitch"] - rn["pitch"])
+            if 1 <= pitch_dist <= 4 and nxt_dur >= max(dur * 1.8, 0.09):
+                rn["isGrace"] = True
+                break
+
+
 def _extract_pedal_intervals(control_changes: list, total_sec: float) -> list[tuple[float, float]]:
-    """Convert MIDI CC64 sustain events into clean (start_sec, end_sec) intervals."""
+    """Convert MIDI CC64 sustain events into crisp (start_sec, end_sec) intervals.
+
+    Uses only a tiny 15ms debounce so intentional 30–60ms re-pedals stay separate
+    and chord changes never smear together.
+    """
     cc64 = sorted(
         (cc for cc in control_changes if getattr(cc, "number", None) == 64),
         key=lambda c: c.time,
@@ -137,25 +170,34 @@ def _extract_pedal_intervals(control_changes: list, total_sec: float) -> list[tu
         if cc.value >= 64 and down_at is None:
             down_at = float(cc.time)
         elif cc.value < 64 and down_at is not None:
-            if cc.time > down_at + 0.03:
+            if cc.time > down_at + 0.02:
                 raw_intervals.append((down_at, float(cc.time)))
             down_at = None
-    if down_at is not None and total_sec > down_at + 0.03:
+    if down_at is not None and total_sec > down_at + 0.02:
         raw_intervals.append((down_at, total_sec))
 
-    # Bridge tiny micro-flutter dips (<= 60ms) so held chords never stutter or drop prematurely
+    # Only debounce sensor/frame glitches (<= 15ms), preserving crisp syncopated re-pedals
     merged: list[tuple[float, float]] = []
     for start, end in raw_intervals:
-        if merged and start - merged[-1][1] <= 0.06:
+        if merged and start - merged[-1][1] <= 0.015:
             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
             merged.append((start, end))
     return merged
 
 
-def _apply_sustain_pedal(raw_notes_sec: list[dict], pedal_intervals: list[tuple[float, float]]) -> None:
-    """Compute sustain_end_sec per note using CC64 pedal intervals and same-pitch re-articulation."""
-    catch_sec = 0.06
+def _apply_sustain_pedal(
+    raw_notes_sec: list[dict],
+    pedal_intervals: list[tuple[float, float]],
+    already_pedal_extended: bool = False,
+) -> None:
+    """Compute sustain_end_sec per note without double-extending pedal-extended models.
+
+    Transkun V2 Aug outputs note offsets already extended by the sustain pedal;
+    re-extending them with CC64 catch windows smears notes across pedal changes.
+    Only extend with CC64 when using a No-Pedal-Ext checkpoint.
+    """
+    catch_sec = 0.025
     by_pitch: dict[int, list[dict]] = {}
     for rn in raw_notes_sec:
         by_pitch.setdefault(rn["pitch"], []).append(rn)
@@ -163,10 +205,10 @@ def _apply_sustain_pedal(raw_notes_sec: list[dict], pedal_intervals: list[tuple[
         pitch_notes.sort(key=lambda x: x["start"])
         for idx, rn in enumerate(pitch_notes):
             sustain_end = rn["end"]
-            for p_start, p_end in pedal_intervals:
-                # Catch notes held into or ending just before pedal-down (handles No-Ext offset jitter)
-                if p_start <= sustain_end + catch_sec and p_end > sustain_end:
-                    sustain_end = p_end
+            if not already_pedal_extended:
+                for p_start, p_end in pedal_intervals:
+                    if p_start <= sustain_end + catch_sec and p_end > sustain_end:
+                        sustain_end = p_end
             # Stop sustain just before the same pitch is struck again so re-played notes articulate cleanly
             if idx + 1 < len(pitch_notes):
                 next_start = pitch_notes[idx + 1]["start"]
@@ -180,24 +222,39 @@ def _apply_sustain_pedal(raw_notes_sec: list[dict], pedal_intervals: list[tuple[
 _KS_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
 _KS_MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
 
-# Chord templates: (suffix, intervals, complexity_penalty)
+# Expanded chord templates: (suffix, intervals, complexity_penalty)
 _CHORD_TEMPLATES: list[tuple[str, tuple[int, ...], float]] = [
     ("", (0, 4, 7), 0.00),
     ("m", (0, 3, 7), 0.00),
-    ("7", (0, 4, 7, 10), 0.06),
-    ("maj7", (0, 4, 7, 11), 0.06),
-    ("m7", (0, 3, 7, 10), 0.05),
-    ("m7b5", (0, 3, 6, 10), 0.11),
-    ("dim", (0, 3, 6), 0.10),
-    ("sus4", (0, 5, 7), 0.10),
-    ("sus2", (0, 2, 7), 0.14),
-    ("6", (0, 4, 7, 9), 0.14),
-    ("m6", (0, 3, 7, 9), 0.14),
-    ("add9", (0, 2, 4, 7), 0.16),
+    ("7", (0, 4, 7, 10), 0.05),
+    ("maj7", (0, 4, 7, 11), 0.05),
+    ("m7", (0, 3, 7, 10), 0.04),
+    ("m7b5", (0, 3, 6, 10), 0.10),
+    ("dim", (0, 3, 6), 0.09),
+    ("dim7", (0, 3, 6, 9), 0.12),
+    ("aug", (0, 4, 8), 0.13),
+    ("sus4", (0, 5, 7), 0.09),
+    ("sus2", (0, 2, 7), 0.12),
+    ("7sus4", (0, 5, 7, 10), 0.12),
+    ("6", (0, 4, 7, 9), 0.12),
+    ("m6", (0, 3, 7, 9), 0.12),
+    ("6/9", (0, 4, 7, 9, 2), 0.16),
+    ("add9", (0, 2, 4, 7), 0.13),
+    ("maj9", (0, 4, 7, 11, 2), 0.14),
+    ("m9", (0, 3, 7, 10, 2), 0.13),
+    ("9", (0, 4, 7, 10, 2), 0.13),
+    ("m11", (0, 3, 7, 10, 2, 5), 0.19),
+    ("11", (0, 4, 7, 10, 2, 5), 0.20),
+    ("13", (0, 4, 7, 10, 2, 9), 0.20),
+    ("7b9", (0, 4, 7, 10, 1), 0.22),
+    ("7#9", (0, 4, 7, 10, 3), 0.22),
 ]
 
 _MAJOR_SCALE_INTERVALS = {0, 2, 4, 5, 7, 9, 11}
 _MINOR_SCALE_INTERVALS = {0, 2, 3, 5, 7, 8, 10}
+_NOTE_NAMES_SHARP = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+_NOTE_NAMES_FLAT = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+_PREFER_FLATS_MAJOR = {1, 3, 5, 6, 8, 10}
 
 
 def _pearson(a: list[float], b: list[float]) -> float:
@@ -224,10 +281,11 @@ def _detect_key(notes: list[dict], total_beats: int) -> tuple[int, bool]:
     hist = [0.0] * 12
     tail_start = max(0.0, float(total_beats) - 8.0)
     for n in notes:
-        dur = max(0.08, float(n.get("sustainBeats", n["durationBeats"])))
+        if n.get("isGrace"):
+            continue
+        dur = max(0.06, float(n["durationBeats"]))
         vel = max(10.0, float(n["velocity"])) / 100.0
         w = dur * vel
-        # Give gentle extra weight to bass roots and the final cadence bars
         if n["pitch"] < 55:
             w *= 1.35
         if n["startBeat"] >= tail_start:
@@ -249,78 +307,84 @@ def _detect_key(notes: list[dict], total_beats: int) -> tuple[int, bool]:
     return best_key
 
 
-def _match_chord_window(
-    window_notes: list[dict],
-    key_pc: int | None = None,
-    key_minor: bool = False,
-) -> tuple[int, str, int | None] | None:
-    if not window_notes:
-        return None
-
+def _window_pc_profile(
+    window_notes: list[dict], win_start: float, win_end: float
+) -> tuple[list[float], int | None, list[float]]:
+    """Build onset-weighted pitch-class energy that resists stale pedal bleed."""
     pc_weight = [0.0] * 12
     bass_weight = [0.0] * 12
     lowest_note: dict | None = None
     for n in window_notes:
-        dur = max(0.08, float(n.get("sustainBeats", n["durationBeats"])))
-        vel = max(10.0, float(n["velocity"])) / 100.0
-        w = dur * vel
+        if n.get("isGrace"):
+            continue
+        n_start = float(n["startBeat"])
+        n_key_end = n_start + max(0.05, float(n["durationBeats"]))
+        # Measure overlap with the key-held portion first, then gentle decay for pedal tails
+        key_overlap = max(0.0, min(win_end, n_key_end) - max(win_start, n_start))
+        if n_start >= win_start - 0.08:
+            # Freshly articulated note inside this window gets full harmonic weight
+            freshness = 1.0
+            eff_dur = max(0.18, min(win_end - win_start, float(n["durationBeats"])))
+        else:
+            # Held over from an earlier beat — decay strongly so stale pedal tails don't hijack new chords
+            age_beats = win_start - n_start
+            freshness = math.exp(-age_beats / 1.4) * (0.75 if key_overlap > 0.1 else 0.30)
+            eff_dur = max(0.08, key_overlap if key_overlap > 0.0 else 0.25)
+
+        vel = max(8.0, float(n["velocity"])) / 100.0
+        w = eff_dur * vel * freshness
+        if w <= 1e-4:
+            continue
         pc = n["pitch"] % 12
         pc_weight[pc] += w
         if n["pitch"] < 58:
-            bass_weight[pc] += w * (1.6 if n["pitch"] < 48 else 1.2)
+            bass_weight[pc] += w * (1.7 if n["pitch"] < 48 else 1.25)
             if lowest_note is None or n["pitch"] < lowest_note["pitch"]:
                 lowest_note = n
 
-    total_w = sum(pc_weight)
-    if total_w <= 0:
-        return None
-
-    norm_pc = [w / total_w for w in pc_weight]
-
-    # Identify strongest bass pitch class independently of chord root (for slash chords)
     bass_pc: int | None = None
     if max(bass_weight) > 0:
         bass_pc = max(range(12), key=lambda pc: bass_weight[pc])
     elif lowest_note is not None:
         bass_pc = lowest_note["pitch"] % 12
 
-    scale_pcs: set[int] | None = None
-    if key_pc is not None:
-        intervals = _MINOR_SCALE_INTERVALS if key_minor else _MAJOR_SCALE_INTERVALS
-        scale_pcs = {(key_pc + iv) % 12 for iv in intervals}
+    return pc_weight, bass_pc, bass_weight
 
-    best_score = -999.0
-    best_root = bass_pc if bass_pc is not None else max(range(12), key=lambda pc: norm_pc[pc])
-    best_qual = ""
 
+def _score_all_chord_states(
+    norm_pc: list[float],
+    bass_pc: int | None,
+    scale_pcs: set[int] | None,
+) -> list[tuple[int, str, float]]:
+    """Return emission score for every (root, quality) template state."""
+    scores: list[tuple[int, str, float]] = []
     for root in range(12):
-        # Skip roots that barely appear in the window unless they are strong bass
         root_energy = norm_pc[root]
         for qual, ivs, penalty in _CHORD_TEMPLATES:
             tone_pcs = {(root + iv) % 12 for iv in ivs}
             in_chord = sum(norm_pc[pc] for pc in tone_pcs)
             out_chord = 1.0 - in_chord
-            # Coverage: reward templates whose tones are actually present
-            covered = sum(1 for pc in tone_pcs if norm_pc[pc] >= 0.08) / len(tone_pcs)
-            # Mild root preference when root matches bass or has strong weight
-            root_bonus = 0.08 if bass_pc == root else 0.0
+            covered = sum(1 for pc in tone_pcs if norm_pc[pc] >= 0.07) / len(tone_pcs)
+            root_bonus = 0.09 if bass_pc == root else 0.0
             root_bonus += 0.05 * min(1.0, root_energy * 3.0)
-            # Diatonic bonus keeps ambiguous slash/cluster chords faithful to the song key
-            diatonic_bonus = 0.0
-            if scale_pcs is not None and tone_pcs.issubset(scale_pcs):
-                diatonic_bonus = 0.045
-            score = in_chord * 1.15 + covered * 0.45 - out_chord * 0.55 - penalty + root_bonus + diatonic_bonus
-            if score > best_score:
-                best_score = score
-                best_root = root
-                best_qual = qual
+            diatonic_bonus = 0.05 if (scale_pcs is not None and tone_pcs.issubset(scale_pcs)) else 0.0
+            score = in_chord * 1.15 + covered * 0.48 - out_chord * 0.58 - penalty + root_bonus + diatonic_bonus
+            scores.append((root, qual, score))
+    return scores
 
-    # Only emit slash bass when a genuine low bass note differs from the chord root
-    slash_bass: int | None = None
-    if bass_pc is not None and bass_pc != best_root and norm_pc[bass_pc] >= 0.06:
-        slash_bass = bass_pc
 
-    return best_root, best_qual, slash_bass
+def _chord_transition_bonus(prev_root: int, prev_qual: str, cur_root: int, cur_qual: str) -> float:
+    """Light harmonic-grammar prior: rewards holding chords & circle-of-fifths motion."""
+    if prev_root == cur_root and prev_qual == cur_qual:
+        return 0.14  # Strong hysteresis eliminates single-window chord flicker
+    if prev_root == cur_root:
+        return 0.05  # e.g. C -> Cmaj7 / Csus4 -> C
+    interval = (cur_root - prev_root) % 12
+    if interval in (5, 7):  # V->I or I->V / IV->I (circle of fifths)
+        return 0.05
+    if interval in (2, 10, 3, 4, 8, 9):  # Stepwise or relative major/minor motion
+        return 0.02
+    return -0.02
 
 
 def _infer_bar_chords(
@@ -330,22 +394,78 @@ def _infer_bar_chords(
     key_pc: int | None = None,
     key_minor: bool = False,
 ) -> list[dict]:
-    """Infer half-bar (2-beat) chords with slash-bass support, merging repeats."""
+    """Infer half-bar chords using onset-weighted profiles + Viterbi smoothing."""
     step = 2 if beats_per_bar >= 4 else beats_per_bar
-    chords: list[dict] = []
+    scale_pcs: set[int] | None = None
+    if key_pc is not None:
+        intervals = _MINOR_SCALE_INTERVALS if key_minor else _MAJOR_SCALE_INTERVALS
+        scale_pcs = {(key_pc + iv) % 12 for iv in intervals}
 
+    windows: list[tuple[int, list[float], int | None, list[tuple[int, str, float]]]] = []
     for b in range(0, int(total_beats), step):
-        # Include notes sounding inside [b, b + step) (not just starting in it)
         win_notes = [
             n
             for n in notes
             if n["startBeat"] < b + step
             and n["startBeat"] + max(n["durationBeats"], n.get("sustainBeats", 0.0)) > b + 0.05
         ]
-        matched = _match_chord_window(win_notes, key_pc=key_pc, key_minor=key_minor)
-        if matched is None:
+        if not win_notes:
             continue
-        root_pc, quality, bass_pc = matched
+        pc_weight, bass_pc, _ = _window_pc_profile(win_notes, float(b), float(b + step))
+        total_w = sum(pc_weight)
+        if total_w <= 0:
+            continue
+        norm_pc = [w / total_w for w in pc_weight]
+        em = _score_all_chord_states(norm_pc, bass_pc, scale_pcs)
+        windows.append((b, norm_pc, bass_pc, em))
+
+    if not windows:
+        return []
+
+    n_states = 12 * len(_CHORD_TEMPLATES)
+    n_win = len(windows)
+    # Viterbi dynamic programming across all chord windows
+    dp = [[-1e9] * n_states for _ in range(n_win)]
+    bp = [[0] * n_states for _ in range(n_win)]
+
+    for s in range(n_states):
+        dp[0][s] = windows[0][3][s][2]
+
+    # Precompute root/qual index tuples once for fast transitions
+    state_meta = [(em[0], em[1]) for em in windows[0][3]]
+    for t in range(1, n_win):
+        gap_beats = windows[t][0] - windows[t - 1][0]
+        use_trans = gap_beats <= step * 2
+        cur_em = windows[t][3]
+        prev_dp = dp[t - 1]
+        for s in range(n_states):
+            c_root, c_qual = state_meta[s]
+            best_val = -1e9
+            best_prev = 0
+            for p in range(n_states):
+                val = prev_dp[p]
+                if use_trans:
+                    p_root, p_qual = state_meta[p]
+                    val += _chord_transition_bonus(p_root, p_qual, c_root, c_qual)
+                if val > best_val:
+                    best_val = val
+                    best_prev = p
+            dp[t][s] = best_val + cur_em[s][2]
+            bp[t][s] = best_prev
+
+    # Backtrack optimal chord sequence
+    path = [0] * n_win
+    path[-1] = max(range(n_states), key=lambda s: dp[-1][s])
+    for t in range(n_win - 2, -1, -1):
+        path[t] = bp[t + 1][path[t + 1]]
+
+    chords: list[dict] = []
+    for t, state_idx in enumerate(path):
+        b, norm_pc, bass_pc, _ = windows[t]
+        root_pc, quality = state_meta[state_idx]
+        slash_bass: int | None = None
+        if bass_pc is not None and bass_pc != root_pc and norm_pc[bass_pc] >= 0.08:
+            slash_bass = bass_pc
 
         # Merge consecutive identical chords inside the same bar for clean sheet music
         if (
@@ -353,7 +473,7 @@ def _infer_bar_chords(
             and (b % beats_per_bar != 0)
             and chords[-1]["rootPc"] == root_pc
             and chords[-1]["quality"] == quality
-            and chords[-1].get("bassPc") == bass_pc
+            and chords[-1].get("bassPc") == slash_bass
             and chords[-1]["startBeat"] + chords[-1]["durationBeats"] == b
         ):
             chords[-1]["durationBeats"] += step
@@ -365,10 +485,119 @@ def _infer_bar_chords(
             "rootPc": root_pc,
             "quality": quality,
         }
-        if bass_pc is not None:
-            evt["bassPc"] = bass_pc
+        if slash_bass is not None:
+            evt["bassPc"] = slash_bass
         chords.append(evt)
     return chords
+
+
+def _polish_chords_with_gemini(
+    chords: list[dict],
+    notes: list[dict],
+    key_pc: int,
+    key_minor: bool,
+    total_beats: int,
+) -> list[dict]:
+    """Optional free-tier Gemini symbolic chord polish (never sends raw audio).
+
+    Runs only when GEMINI_API_KEY is configured. Gracefully returns the Viterbi
+    chords on any missing key, rate limit, timeout, or schema mismatch.
+    """
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or not chords or len(chords) > 220:
+        return chords
+
+    eff_maj = (key_pc + 3) % 12 if key_minor else key_pc
+    names = _NOTE_NAMES_FLAT if eff_maj in _PREFER_FLATS_MAJOR else _NOTE_NAMES_SHARP
+    valid_quals = {q for q, _, _ in _CHORD_TEMPLATES}
+
+    payload_windows = []
+    for idx, ch in enumerate(chords):
+        s_b = float(ch["startBeat"])
+        e_b = s_b + float(ch["durationBeats"])
+        win = [
+            n
+            for n in notes
+            if not n.get("isGrace")
+            and n["startBeat"] < e_b
+            and n["startBeat"] + float(n["durationBeats"]) > s_b + 0.04
+        ]
+        pc_w, bass_pc, _ = _window_pc_profile(win, s_b, e_b)
+        top_pcs = [
+            names[pc]
+            for pc in sorted(range(12), key=lambda p: pc_w[p], reverse=True)[:6]
+            if pc_w[pc] > 0.05
+        ]
+        payload_windows.append(
+            {
+                "i": idx,
+                "b": ch["startBeat"],
+                "bass": names[bass_pc] if bass_pc is not None else None,
+                "pcs": top_pcs,
+                "guess": f"{ch['rootPc']}:{ch['quality']}"
+                + (f"/{ch['bassPc']}" if "bassPc" in ch else ""),
+            }
+        )
+
+    prompt = (
+        f"You are a harmonic analyst. Song key: {names[key_pc]}{'m' if key_minor else ''} "
+        f"(rootPc={key_pc}, totalBeats={total_beats}). "
+        f"Refine each chord guess using ONLY the sounding pitch classes (pcs) and bass note. "
+        f"Allowed qualities: {sorted(valid_quals)}. "
+        f"Return STRICT JSON array of objects with integer rootPc (0-11), string quality (from allowed), "
+        f"optional integer bassPc (0-11 or null), and matching index i. Do not change i or omit items.\n"
+        f"Data: {json.dumps(payload_windows, separators=(',', ':'))}"
+    )
+
+    body = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
+        }
+    ).encode("utf-8")
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-3.5-flash-lite:generateContent?key={api_key}"
+    )
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        txt = raw["candidates"][0]["content"]["parts"][0]["text"]
+        items = json.loads(txt)
+        if not isinstance(items, list):
+            return chords
+        refined = [dict(c) for c in chords]
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            idx = it.get("i")
+            r_pc = it.get("rootPc")
+            qual = it.get("quality")
+            b_pc = it.get("bassPc")
+            if (
+                isinstance(idx, int)
+                and 0 <= idx < len(refined)
+                and isinstance(r_pc, int)
+                and 0 <= r_pc <= 11
+                and isinstance(qual, str)
+                and qual in valid_quals
+            ):
+                refined[idx]["rootPc"] = r_pc
+                refined[idx]["quality"] = qual
+                if isinstance(b_pc, int) and 0 <= b_pc <= 11 and b_pc != r_pc:
+                    refined[idx]["bassPc"] = b_pc
+                else:
+                    refined[idx].pop("bassPc", None)
+        return refined
+    except Exception:
+        return chords
 
 
 def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
@@ -481,11 +710,10 @@ def _detect_song_type(y, sr: int) -> tuple[Literal["solo_piano", "full_band"], d
 
 
 def _filter_cqt_ghost_notes(inst_notes: list[dict], piano_wav: Path) -> list[dict]:
-    """Cross-check weak/short/high notes against isolated piano.wav CQT energy.
+    """Cross-check only extreme weak/short/ultra-high blips against isolated piano.wav CQT.
 
-    Strong notes (vel >= 38, pitch < 84, dur >= 0.09s) are always preserved so
-    inner chord voicings survive. Only borderline bleed candidates from other/bass
-    stems are dropped when isolated piano energy at that pitch is near silence.
+    Intentionally conservative: htdemucs_6s frequently ducks soft piano chords into
+    other.wav, so only near-silent ultra-high or very faint short blips are dropped.
     """
     if not inst_notes or not piano_wav.exists():
         return inst_notes
@@ -517,8 +745,8 @@ def _filter_cqt_ghost_notes(inst_notes: list[dict], piano_wav: Path) -> list[dic
             p = rn["pitch"]
             dur = rn["end"] - rn["start"]
             vel = rn["velocity"]
-            is_borderline = vel < 38 or p >= 84 or dur < 0.09
-            if not is_borderline or not (21 <= p <= 108):
+            is_extreme = vel < 24 or p >= 88 or dur < 0.045
+            if not is_extreme or not (21 <= p <= 108):
                 kept.append(rn)
                 continue
             f0 = max(0, min(n_frames - 1, int((rn["start"] - 0.02) * fps)))
@@ -526,13 +754,11 @@ def _filter_cqt_ghost_notes(inst_notes: list[dict], piano_wav: Path) -> list[dic
             bin_idx = p - 21
             peak_e = float(np.max(cqt[bin_idx, f0:f1]))
             local_med = float(np.median(cqt[:, f0:f1])) + 1e-8
-            # Drop only when the isolated piano stem has practically no energy at this pitch
-            if peak_e < max(global_med * 0.45, local_med * 0.35):
+            if peak_e < max(global_med * 0.25, local_med * 0.20):
                 continue
             kept.append(rn)
         return kept
     except Exception:
-        # Never fail transcription if optional CQT verification errors out
         return inst_notes
 
 
@@ -547,7 +773,7 @@ def _normalize_for_transkun(src: Path, dst: Path, gentle_level: bool = False) ->
     if gentle_level:
         cmd.extend([
             "-af",
-            "alimiter=limit=0.95:level=disabled",
+            "alimiter=limit=0.98:level=disabled",
         ])
     cmd.extend(["-ar", "44100", "-ac", "2", "-sample_fmt", "s16", str(dst)])
     subprocess.run(cmd, check=True)
@@ -563,7 +789,7 @@ def _build_harmonic_mix(stem_dir: Path, out_wav: Path) -> Path | None:
     without ever muting full-band chord/melody sections.
     """
     weighted_stems: list[tuple[Path, float]] = []
-    for name, gain in (("piano.wav", 1.25), ("other.wav", 0.75), ("bass.wav", 0.35)):
+    for name, gain in (("piano.wav", 1.35), ("other.wav", 0.70), ("bass.wav", 0.25)):
         p = stem_dir / name
         if p.exists():
             weighted_stems.append((p, gain))
@@ -584,7 +810,7 @@ def _build_harmonic_mix(stem_dir: Path, out_wav: Path) -> Path | None:
 
     filter_complex = ";".join(filter_parts) + (
         f";{''.join(mix_inputs)}amix=inputs={len(weighted_stems)}:normalize=0:dropout_transition=0,"
-        "alimiter=limit=0.95:level=disabled[out]"
+        "alimiter=limit=0.98:level=disabled[out]"
     )
     cmd.extend([
         "-filter_complex",
@@ -601,6 +827,42 @@ def _build_harmonic_mix(stem_dir: Path, out_wav: Path) -> Path | None:
     ])
     subprocess.run(cmd, check=True)
     return out_wav
+
+
+def _build_beat_mapper(y, sr: int) -> tuple[int, Callable[[float], float]]:
+    """Track real beat timestamps so chords/barlines follow rubato & tempo drift.
+
+    Returns (median_bpm, sec_to_beat_fn).
+    """
+    import librosa
+    import numpy as np
+
+    try:
+        tempo_est, beat_times = librosa.beat.beat_track(y=y, sr=sr, units="time")
+        tempo_val = float(tempo_est[0] if hasattr(tempo_est, "__len__") else tempo_est) or 100.0
+        bt = np.asarray(beat_times, dtype=float)
+        bt = bt[np.isfinite(bt)]
+        if bt.size >= 4:
+            diffs = np.diff(bt)
+            diffs = diffs[(diffs > 0.2) & (diffs < 2.0)]
+            if diffs.size >= 2:
+                med_dt = float(np.median(diffs))
+                bpm = max(40, min(220, round(60.0 / med_dt)))
+                beat_idx = np.arange(bt.size, dtype=float)
+
+                def sec_to_beat(t: float) -> float:
+                    if t < bt[0]:
+                        return max(0.0, (t - float(bt[0])) / med_dt)
+                    if t > bt[-1]:
+                        return float(beat_idx[-1]) + (t - float(bt[-1])) / med_dt
+                    return float(np.interp(t, bt, beat_idx))
+
+                return bpm, sec_to_beat
+        bpm = max(40, min(220, round(tempo_val)))
+    except Exception:
+        bpm = 100
+
+    return bpm, (lambda t: max(0.0, t * bpm / 60.0))
 
 
 def _separate_full_band(
@@ -667,7 +929,7 @@ def _run_transcription_pipeline(
     slug = _slugify(title)
     device_flag = "cuda" if torch.cuda.is_available() else "cpu"
 
-    # Load mono audio once for auto-routing, tempo detection, and duration metadata
+    # Load mono audio once for auto-routing, beat-grid tracking, and duration metadata
     y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
     audio_dur = float(len(y)) / float(sr) if sr else 0.0
 
@@ -694,23 +956,24 @@ def _run_transcription_pipeline(
     v2_aug = _find_transkun_v2_aug()
     tx_cmd = ["transkun", str(tx_wav), str(mid_path), "--device", device_flag]
     engine_label = "Transkun V2"
+    already_pedal_extended = False
     if v2_aug is not None:
         weight_path, conf_path = v2_aug
         tx_cmd.extend(["--weight", str(weight_path), "--conf", str(conf_path)])
         engine_label = "Transkun V2 Aug"
+        # Transkun V2 Aug outputs pedal-extended note offsets already — do NOT re-extend with CC64
+        already_pedal_extended = True
     subprocess.run(tx_cmd, check=True)
 
-    tempo_est, _ = librosa.beat.beat_track(y=y, sr=sr)
-    bpm_val = float(tempo_est[0] if hasattr(tempo_est, "__len__") else tempo_est) or 100.0
-    bpm = max(40, min(220, round(bpm_val)))
+    bpm, sec_to_beat = _build_beat_mapper(y, sr)
 
     pm = pretty_midi.PrettyMIDI(str(mid_path))
     raw_notes_sec: list[dict] = []
     pedal_intervals: list[tuple[float, float]] = []
 
-    # Filter phantom resonance/bleed blips while keeping soft inner voicings & grace notes intact.
-    min_vel = 14 if resolved_type == "solo_piano" else 20
-    min_dur = 0.04 if resolved_type == "solo_piano" else 0.05
+    # Preserve quiet inner voicings & 18–55ms grace notes while dropping tiny noise dust.
+    min_vel = 8 if resolved_type == "solo_piano" else 12
+    min_dur = 0.018 if resolved_type == "solo_piano" else 0.022
 
     for inst in pm.instruments:
         if inst.is_drum:
@@ -727,7 +990,7 @@ def _run_transcription_pipeline(
                 {
                     "pitch": int(n.pitch),
                     "start": float(n.start),
-                    "end": max(float(n.start) + 0.04, float(n.end)),
+                    "end": max(float(n.start) + 0.018, float(n.end)),
                     "velocity": vel,
                 }
             )
@@ -736,17 +999,22 @@ def _run_transcription_pipeline(
         # Remove ultra-high bell/shimmer synth harmonic clusters mistaken for piano
         if resolved_type != "solo_piano":
             inst_notes = _filter_synth_bleed_notes(inst_notes)
-        # Verify borderline weak/short/high notes against isolated piano.wav CQT energy
+        # Conservative CQT check: only drops near-silent extreme blips
         if resolved_type == "full_band" and piano_wav is not None:
             inst_notes = _filter_cqt_ghost_notes(inst_notes, piano_wav)
-        _apply_sustain_pedal(inst_notes, inst_pedals)
+        _tag_grace_notes(inst_notes)
+        _apply_sustain_pedal(
+            inst_notes, inst_pedals, already_pedal_extended=already_pedal_extended
+        )
         raw_notes_sec.extend(inst_notes)
 
     raw_notes: list[dict] = []
     for rn in raw_notes_sec:
-        s_beat = rn["start"] * bpm / 60.0
-        d_beat = max(0.08, (rn["end"] - rn["start"]) * bpm / 60.0)
-        sus_beat = max(d_beat, (rn.get("sustain_end", rn["end"]) - rn["start"]) * bpm / 60.0)
+        s_beat = sec_to_beat(rn["start"])
+        e_beat = sec_to_beat(rn["end"])
+        sus_end_beat = sec_to_beat(rn.get("sustain_end", rn["end"]))
+        d_beat = max(0.03, e_beat - s_beat)
+        sus_beat = max(d_beat, sus_end_beat - s_beat)
         raw_notes.append(
             {
                 "pitch": rn["pitch"],
@@ -754,6 +1022,7 @@ def _run_transcription_pipeline(
                 "durationBeats": d_beat,
                 "sustainBeats": sus_beat,
                 "velocity": rn["velocity"],
+                "isGrace": bool(rn.get("isGrace")),
             }
         )
 
@@ -762,15 +1031,16 @@ def _run_transcription_pipeline(
         (n["startBeat"] + max(n["durationBeats"], n.get("sustainBeats", 0.0)) for n in notes),
         default=16.0,
     )
-    total_beats = int(math.ceil(max(max_beat, audio_dur * bpm / 60.0) / 4.0) * 4)
+    total_beats = int(math.ceil(max(max_beat, sec_to_beat(audio_dur)) / 4.0) * 4)
     key_pc, key_minor = _detect_key(notes, total_beats)
     chords = _infer_bar_chords(notes, total_beats, 4, key_pc=key_pc, key_minor=key_minor)
+    chords = _polish_chords_with_gemini(chords, notes, key_pc, key_minor, total_beats)
 
     pedal_intervals.sort(key=lambda iv: iv[0])
     pedal_events = [
         {
-            "startBeat": round(p_start * bpm / 60.0, 4),
-            "endBeat": round(p_end * bpm / 60.0, 4),
+            "startBeat": round(sec_to_beat(p_start), 4),
+            "endBeat": round(sec_to_beat(p_end), 4),
         }
         for p_start, p_end in pedal_intervals
     ]
@@ -787,6 +1057,7 @@ def _run_transcription_pipeline(
         "notes": notes,
         "chords": chords,
         "pedalEvents": pedal_events,
+        "pedalExtended": already_pedal_extended,
         "source": "gig-pack",
     }
 
@@ -805,6 +1076,7 @@ def _run_transcription_pipeline(
 
 @app.function(
     image=image,
+    secrets=[modal.Secret.from_name("ivoryprep-gemini")],
     # NOTE: Modal requires a payment method on file for T4 GPU functions.
     # Running on 4 vCPU works on the card-less $1 free tier and cuts htdemucs_6s
     # + Transkun time roughly in half; swap to gpu="T4" once a card is added.
@@ -831,6 +1103,7 @@ def transcribe_audio_worker(
 
 @app.function(
     image=image,
+    secrets=[modal.Secret.from_name("ivoryprep-gemini")],
     # NOTE: Lightweight web endpoint; heavy ML runs in transcribe_audio_worker
     cpu=2.0,
     memory=4096,
@@ -862,8 +1135,11 @@ def fastapi_app():
             "ok": True,
             "engine": "transkun-v2-aug" if v2_aug_ready else "transkun-v2",
             "v2AugLoaded": v2_aug_ready,
-            "version": 8,
+            "version": 9,
             "asyncJobs": True,
+            "beatGrid": True,
+            "viterbiChords": True,
+            "geminiPolish": bool(os.getenv("GEMINI_API_KEY", "").strip()),
             "modes": ["auto", "full_band", "full_mix", "solo_piano"],
         }
 

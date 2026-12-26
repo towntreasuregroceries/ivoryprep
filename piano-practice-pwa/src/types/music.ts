@@ -18,6 +18,8 @@ export interface NoteEvent {
   velocity: number;
   /** Assigned hand for visual color-coding & LH/RH muting */
   hand: Hand;
+  /** True when detected as a short ornamental grace note (acciaccatura) */
+  isGrace?: boolean;
 }
 
 export interface PedalEvent {
@@ -67,6 +69,8 @@ export interface SongData {
   chords: ChordEvent[];
   /** Optional CC64 sustain pedal intervals from MIDI transcription */
   pedalEvents?: PedalEvent[];
+  /** True when note offsets already include sustain pedal extension (e.g. Transkun V2 Aug) */
+  pedalExtended?: boolean;
   /** Optional attached real audio stems */
   stems?: SongStems;
   /** Source metadata (demo, midi, gig-pack) */

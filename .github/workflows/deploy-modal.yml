@@ -23,6 +23,18 @@ jobs:
       - name: Install Modal CLI
         run: python -m pip install --upgrade pip modal
 
+      - name: Sync Gemini API key to Modal secret
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            modal secret create ivoryprep-gemini GEMINI_API_KEY="$GEMINI_API_KEY" --force
+          else
+            modal secret create ivoryprep-gemini GEMINI_API_KEY="" --force
+          fi
+
       - name: Deploy ivoryprep-transcriber to Modal
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
