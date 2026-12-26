@@ -43,6 +43,16 @@ export function keySignatureAccidentals(keyPc: number, keyMinor = false): number
   return MAJOR_KEY_SIG[mod12(effectiveMajorPc)] ?? 0;
 }
 
+/**
+ * Returns the number of tracked pulse beats per bar.
+ * Compound meters (6/8, 9/8, 12/8) use dotted-quarter pulses (2, 3, 4 beats/bar).
+ */
+export function getBeatsPerBar(timeSignature: [number, number]): number {
+  const [num, den] = timeSignature;
+  if (den === 8 && num >= 6 && num % 3 === 0) return num / 3;
+  return Math.max(1, num);
+}
+
 export function mod12(n: number): number {
   return ((n % 12) + 12) % 12;
 }

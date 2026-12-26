@@ -6,6 +6,7 @@ import {
   TREBLE_FLAT_STEPS,
   TREBLE_SHARP_STEPS,
   formatChordSymbol,
+  getBeatsPerBar,
   keySignatureAccidentals,
   midiToStaffPosition,
   transposePc,
@@ -26,11 +27,10 @@ interface SheetMusicViewProps {
 // Refined compact engraving proportions with generous chord-symbol headroom
 const LINE_GAP = 7.5;
 const HALF_STEP = LINE_GAP / 2;
-const TREBLE_TOP_Y = 74;  // F5 (step 38) — plenty of headroom below chord lane
-const BASS_TOP_Y = 148;   // A3 (step 24)
+const TREBLE_TOP_Y = 78;  // F5 (step 38) — plenty of headroom below chord & 8va lanes
+const BASS_TOP_Y = 152;   // A3 (step 24)
 const BAR_WIDTH = 204;
-const CLEF_MARGIN = 104;
-const SVG_HEIGHT = 224;
+const SVG_HEIGHT = 228;
 const QUANTIZE_GRID = 0.25; // Sixteenth-note visual grid (preserves runs & inner entrances)
 const DYNAMIC_LABELS = ['pp', 'p', 'mp', 'mf', 'f', 'ff'] as const;
 
@@ -58,14 +58,18 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
   onSeekBeat,
 }) => {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const beatsPerBar = song.timeSignature[0];
+  const [sigNum, sigDen] = song.timeSignature;
+  const beatsPerBar = getBeatsPerBar(song.timeSignature);
   const barCount = Math.max(1, Math.ceil(song.totalBeats / beatsPerBar));
   const targetKeyPc = transposePc(song.keyPc, transposeSemitones);
   const sigCount = keySignatureAccidentals(targetKeyPc, song.keyMinor);
+  const absSig = Math.abs(sigCount);
+  const timeSigX = 54 + absSig * 7 + (absSig > 0 ? 5 : 0);
+  const clefMargin = Math.max(106, timeSigX + (sigNum >= 10 ? 28 : 22));
   const pxPerBeat = BAR_WIDTH / beatsPerBar;
-  const totalWidth = CLEF_MARGIN + barCount * BAR_WIDTH + 28;
+  const totalWidth = clefMargin + barCount * BAR_WIDTH + 28;
 
-  const beatToX = (beat: number) => CLEF_MARGIN + beat * pxPerBeat;
+  const beatToX = (beat: number) => clefMargin + beat * pxPerBeat;
 
   const playheadX = beatToX(Math.max(0, Math.min(song.totalBeats, currentBeat)));
 
@@ -79,9 +83,36 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
     }
   }, [playheadX]);
 
-  const { chordColumns, beamGroups, graceRenderNotes, dynamicMarks } = useMemo(() => {
+  const { chordColumns, beamGroups, graceRenderNotes, dynamicMarks, octaveBrackets } = useMemo(() => {
     const secPerBeat = 60 / Math.max(1, song.bpm);
-    const mappedAll = song.notes.map((note) => {
+
+    // Display-only de-stutter: merge micro-repeated same-pitch fragments (< 0.22 beat gap)
+    // so older saved transcriptions & pad shimmer never clutter the engraved staff.
+    const sortedRaw = [...song.notes].sort((a, b) => a.startBeat - b.startBeat || a.pitch - b.pitch);
+    const cleanedNotes: typeof song.notes = [];
+    const lastByPitchHand = new Map<string, (typeof song.notes)[number]>();
+    for (const n of sortedRaw) {
+      const k = `${n.hand}-${n.pitch}`;
+      const prev = lastByPitchHand.get(k);
+      if (prev) {
+        const ioi = n.startBeat - prev.startBeat;
+        const prevEnd = prev.startBeat + prev.durationBeats;
+        const gap = n.startBeat - prevEnd;
+        const isDisplayStutter =
+          (ioi < 0.20 && gap < 0.08 && n.velocity <= prev.velocity + 12) ||
+          (gap <= 0.04 && n.durationBeats < 0.22 && n.velocity <= prev.velocity + 6);
+        if (isDisplayStutter) {
+          prev.durationBeats = Math.max(prev.durationBeats, n.startBeat + n.durationBeats - prev.startBeat);
+          prev.velocity = Math.max(prev.velocity, n.velocity);
+          continue;
+        }
+      }
+      const copy = { ...n };
+      cleanedNotes.push(copy);
+      lastByPitchHand.set(k, copy);
+    }
+
+    const mappedAll = cleanedNotes.map((note) => {
       const pitch = note.pitch + transposeSemitones;
       const isTreble = note.hand === 'R' ? pitch >= 55 : pitch >= 62;
       const isActive =
@@ -197,7 +228,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
       const isTreble = first.isTreble;
       const hand = first.note.hand;
       const barIdx = Math.floor(qBeat / beatsPerBar);
-      const halfBarIdx = Math.floor((qBeat % beatsPerBar) / 2);
+      const halfBarIdx = Math.floor((qBeat % beatsPerBar) / Math.max(1, beatsPerBar / 2));
 
       // Use 8va display on treble chords reaching C6 (84+) so ledger lines never collide with chord names
       const maxPitch = Math.max(...group.map((g) => g.pitch));
@@ -303,6 +334,43 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
 
     cols.sort((a, b) => a.qBeat - b.qBeat || (a.isTreble === b.isTreble ? 0 : a.isTreble ? -1 : 1));
 
+    // Collapse consecutive 8va columns into single clean dashed spanning brackets (never stacked text!)
+    interface OctaveBracket {
+      key: string;
+      x1: number;
+      x2: number;
+      y: number;
+    }
+    const octCols = cols.filter((c) => c.is8va);
+    const brackets: OctaveBracket[] = [];
+    if (octCols.length > 0) {
+      let startCol = octCols[0];
+      let endCol = octCols[0];
+      let minStemTop = Math.min(TREBLE_TOP_Y - 14, startCol.stemY2 - 6);
+      const flushBracket = (idx: number) => {
+        brackets.push({
+          key: `oct-${idx}`,
+          x1: startCol.x - 6,
+          x2: endCol.x + 12,
+          y: Math.max(46, Math.min(TREBLE_TOP_Y - 16, minStemTop)),
+        });
+      };
+      let bIdx = 0;
+      for (let i = 1; i < octCols.length; i++) {
+        const cur = octCols[i];
+        if (cur.qBeat - endCol.qBeat <= 2.25 && cur.barIdx - endCol.barIdx <= 1) {
+          endCol = cur;
+          minStemTop = Math.min(minStemTop, cur.stemY2 - 6);
+        } else {
+          flushBracket(bIdx++);
+          startCol = cur;
+          endCol = cur;
+          minStemTop = Math.min(TREBLE_TOP_Y - 14, cur.stemY2 - 6);
+        }
+      }
+      flushBracket(bIdx);
+    }
+
     // Group consecutive eighth notes inside the same bar/half-bar/staff/hand into clean beams
     interface BeamGroup {
       key: string;
@@ -394,16 +462,43 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
       flushRun(rIdx);
     }
 
-    return { chordColumns: cols, beamGroups: beams, graceRenderNotes, dynamicMarks: dynMarks };
-  }, [song, transposeSemitones, targetKeyPc, currentBeat, muteLH, muteRH, beatsPerBar]);
+    return {
+      chordColumns: cols,
+      beamGroups: beams,
+      graceRenderNotes,
+      dynamicMarks: dynMarks,
+      octaveBrackets: brackets,
+    };
+  }, [song, transposeSemitones, targetKeyPc, currentBeat, muteLH, muteRH, beatsPerBar, clefMargin, pxPerBeat]);
 
   const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
-    const rawBeat = (clickX - CLEF_MARGIN) / pxPerBeat;
+    const rawBeat = (clickX - clefMargin) / pxPerBeat;
     const barIdx = Math.max(0, Math.min(barCount - 1, Math.floor(rawBeat / beatsPerBar)));
     onSeekBeat(barIdx * beatsPerBar);
   };
+
+  // Deduplicate/space chord symbols so labels never overlap visually
+  const visibleChords = useMemo(() => {
+    const out: Array<{ key: string; x: number; sym: string; active: boolean }> = [];
+    let lastX = -999;
+    song.chords.forEach((chord, idx) => {
+      const x = clefMargin + chord.startBeat * pxPerBeat + 6;
+      const sym = formatChordSymbol(chord, transposeSemitones, targetKeyPc, song.keyMinor);
+      const active =
+        currentBeat >= chord.startBeat && currentBeat < chord.startBeat + chord.durationBeats;
+      if (x - lastX < 48 && out.length > 0 && out[out.length - 1].sym === sym) {
+        return;
+      }
+      if (x - lastX < 38) {
+        return;
+      }
+      out.push({ key: `ch-${idx}`, x, sym, active });
+      lastX = x;
+    });
+    return out;
+  }, [song.chords, song.keyMinor, clefMargin, pxPerBeat, transposeSemitones, targetKeyPc, currentBeat]);
 
   return (
     <div className="sheet-wrapper">
@@ -499,9 +594,17 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               </text>
             ))}
 
+          {/* Time signature stacked cleanly on both staves */}
+          <g fill="#2e2922" fontFamily="Georgia, serif" fontWeight={700} fontSize={15} textAnchor="middle">
+            <text x={timeSigX} y={TREBLE_TOP_Y + 13}>{sigNum}</text>
+            <text x={timeSigX} y={TREBLE_TOP_Y + 28}>{sigDen}</text>
+            <text x={timeSigX} y={BASS_TOP_Y + 13}>{sigNum}</text>
+            <text x={timeSigX} y={BASS_TOP_Y + 28}>{sigDen}</text>
+          </g>
+
           {/* Barlines and bar numbers */}
           {Array.from({ length: barCount + 1 }).map((_, barIdx) => {
-            const x = CLEF_MARGIN + barIdx * BAR_WIDTH;
+            const x = clefMargin + barIdx * BAR_WIDTH;
             return (
               <React.Fragment key={`bar-${barIdx}`}>
                 <line
@@ -523,25 +626,57 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
           })}
 
           {/* Dedicated Chord Symbol Lane (clear above treble staff) */}
-          {song.chords.map((chord, idx) => {
-            const x = beatToX(chord.startBeat) + 6;
-            const sym = formatChordSymbol(chord, transposeSemitones, targetKeyPc, song.keyMinor);
-            const active =
-              currentBeat >= chord.startBeat && currentBeat < chord.startBeat + chord.durationBeats;
-            return (
+          {visibleChords.map((ch) => (
+            <text
+              key={ch.key}
+              x={ch.x}
+              y={30}
+              fontSize={12}
+              fontWeight={ch.active ? 800 : 700}
+              fill={ch.active ? '#0f766e' : '#1f1b16'}
+              fontFamily="system-ui, -apple-system, sans-serif"
+            >
+              {ch.sym}
+            </text>
+          ))}
+
+          {/* Spanning 8va dashed octave brackets (one clean bracket per high phrase) */}
+          {octaveBrackets.map((br) => (
+            <g key={br.key} opacity={0.78}>
               <text
-                key={`ch-${idx}`}
-                x={x}
-                y={30}
-                fontSize={12}
-                fontWeight={active ? 800 : 700}
-                fill={active ? '#0f766e' : '#1f1b16'}
-                fontFamily="system-ui, -apple-system, sans-serif"
+                x={br.x1}
+                y={br.y + 3}
+                fontSize={9.5}
+                fontStyle="italic"
+                fontWeight={700}
+                fill="#5c5346"
+                fontFamily="Georgia, serif"
               >
-                {sym}
+                8va
               </text>
-            );
-          })}
+              {br.x2 - br.x1 > 28 && (
+                <>
+                  <line
+                    x1={br.x1 + 19}
+                    x2={br.x2}
+                    y1={br.y}
+                    y2={br.y}
+                    stroke="#5c5346"
+                    strokeWidth={0.95}
+                    strokeDasharray="3,2.5"
+                  />
+                  <line
+                    x1={br.x2}
+                    x2={br.x2}
+                    y1={br.y}
+                    y2={br.y + 6}
+                    stroke="#5c5346"
+                    strokeWidth={0.95}
+                  />
+                </>
+              )}
+            </g>
+          ))}
 
           {/* Expressive Dynamic Markings (pp–ff) between treble & bass staves */}
           {dynamicMarks.map((dm) => (
@@ -628,6 +763,9 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                   : '#92400e';
             const isWhole = col.maxDuration >= 3.5;
             const isHollow = col.maxDuration >= 1.75;
+            const isDotted =
+              (col.maxDuration >= 1.32 && col.maxDuration < 1.75) ||
+              (col.maxDuration >= 2.65 && col.maxDuration < 3.5);
             const isEighth = col.maxDuration < 0.72;
             const isSixteenth = col.maxDuration < 0.36;
             const hasRightOffset = col.notes.some((n) => n.headOffsetX > 0);
@@ -635,20 +773,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
 
             return (
               <g key={col.key} opacity={col.isMuted ? 0.42 : 1}>
-                {col.is8va && (
-                  <text
-                    x={col.x - 6}
-                    y={Math.min(TREBLE_TOP_Y - 12, col.stemY2 - 6)}
-                    fontSize={9}
-                    fontStyle="italic"
-                    fontWeight={600}
-                    fill="#6b6254"
-                    fontFamily="Georgia, serif"
-                  >
-                    8va
-                  </text>
-                )}
-
                 {col.ledgerYs.map((ly, li) => (
                   <line
                     key={li}
@@ -725,6 +849,9 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                         stroke={fill}
                         strokeWidth={isHollow ? 1.5 : 0.7}
                       />
+                      {isDotted && (
+                        <circle cx={nx + 7.2} cy={n.y - 0.8} r={1.3} fill={fill} />
+                      )}
                     </React.Fragment>
                   );
                 })}

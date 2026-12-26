@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { KeyLayout } from '../music/pianoLayout';
 import type { FingerNumber, SongData } from '../types/music';
-import { keyPreferFlats, midiToNoteName, transposePc } from '../music/theory';
+import { formatChordSymbol, getBeatsPerBar, keyPreferFlats, midiToNoteName, transposePc } from '../music/theory';
 
 interface PianoRollCanvasProps {
   song: SongData;
@@ -152,7 +152,8 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     }
 
     // Horizontal beat & bar lines
-    const beatsPerBar = song.timeSignature[0];
+    const beatsPerBar = getBeatsPerBar(song.timeSignature);
+    const targetKeyPc = transposePc(song.keyPc, transposeSemitones);
     const startBeatInt = Math.max(0, Math.floor(currentBeat));
     const endBeatInt = Math.min(song.totalBeats, Math.ceil(currentBeat + VISIBLE_BEATS + 1));
     for (let b = startBeatInt; b <= endBeatInt; b++) {
@@ -169,11 +170,33 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
       if (isBar) {
         ctx.fillStyle = 'rgba(247,242,231,0.42)';
         ctx.font = '10px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
         ctx.fillText(`${Math.floor(b / beatsPerBar) + 1}`, 8, y - 4);
       }
     }
 
-    const preferFlats = keyPreferFlats(transposePc(song.keyPc, transposeSemitones), song.keyMinor);
+    // Subtle chord symbol badges along left edge (matching Songscription.ai readability)
+    let lastChordLabelY = 9999;
+    for (const ch of song.chords) {
+      if (ch.startBeat < currentBeat - 0.5 || ch.startBeat > currentBeat + VISIBLE_BEATS + 0.5) continue;
+      const cy = hitY - (ch.startBeat - currentBeat) * pxPerBeat - 8;
+      if (cy < 12 || cy > hitY - 12 || Math.abs(lastChordLabelY - cy) < 20) continue;
+      const sym = formatChordSymbol(ch, transposeSemitones, targetKeyPc, song.keyMinor);
+      ctx.font = 'bold 10.5px system-ui, -apple-system, sans-serif';
+      const tw = ctx.measureText(sym).width;
+      ctx.fillStyle = 'rgba(20, 20, 17, 0.78)';
+      ctx.beginPath();
+      ctx.roundRect(6, cy - 10, tw + 10, 15, 4);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(247, 242, 231, 0.88)';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(sym, 11, cy - 2.5);
+      lastChordLabelY = cy;
+    }
+
+    const preferFlats = keyPreferFlats(targetKeyPc, song.keyMinor);
 
     // Falling note blocks
     for (const note of song.notes) {
@@ -188,20 +211,27 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
       const w = Math.max(6, layout.width * width - 2);
       const bottomY = hitY - (note.startBeat - currentBeat) * pxPerBeat;
       const topY = hitY - (noteEnd - currentBeat) * pxPerBeat;
-      const h = Math.max(8, bottomY - topY);
+      const rawH = bottomY - topY;
+      const h = Math.max(4.5, rawH);
 
       const isActive = currentBeat >= note.startBeat && currentBeat < noteEnd;
       const isMuted = note.hand === 'L' ? muteLH : muteRH;
+      const isGhostFragment = note.durationBeats < 0.08 && note.velocity < 26;
 
       let fill = note.hand === 'R' ? '#14b8a6' : '#f59e0b';
       if (isActive) fill = note.hand === 'R' ? '#5eead4' : '#fcd34d';
       if (isMuted) fill = '#4b4840';
 
+      ctx.save();
+      if (isGhostFragment && !isActive) {
+        ctx.globalAlpha = 0.45;
+      }
+
       // Rounded rect
       const r = Math.min(5, w / 3, h / 3);
       ctx.fillStyle = fill;
       ctx.beginPath();
-      ctx.roundRect(x, topY, w, h, r);
+      ctx.roundRect(x, bottomY - h, w, h, r);
       ctx.fill();
 
       // Active highlight border
@@ -214,6 +244,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
         ctx.lineWidth = 1;
         ctx.stroke();
       }
+      ctx.restore();
 
       const cx = x + w / 2;
       const visTop = Math.max(topY, 0);

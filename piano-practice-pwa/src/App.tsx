@@ -36,6 +36,7 @@ import {
   formatChordSymbol,
   formatKeyName,
   formatPitchClass,
+  getBeatsPerBar,
   getChordTonePcs,
   keyPreferFlats,
   transposePc,
@@ -404,7 +405,7 @@ export function App() {
     }
     setCurrentBeat(0);
     setLoopStartBeat(0);
-    setLoopEndBeat(Math.min(song.totalBeats, song.timeSignature[0] * 2));
+    setLoopEndBeat(Math.min(song.totalBeats, getBeatsPerBar(song.timeSignature) * 2));
     localClockRef.current = { startSongSec: 0, startCtxTime: 0 };
     resetSchedCursors(0);
   }, [activeSongId, song.totalBeats, song.timeSignature, resetSchedCursors]);
@@ -567,7 +568,7 @@ export function App() {
         if (!curMix.muteMetronome && curMix.metronome > 0.01 && nextMetro >= 0) {
           const startAt = beatToAudioTime(nextMetro);
           if (startAt >= ctx.currentTime - 0.04) {
-            const isDownbeat = nextMetro % curSong.timeSignature[0] === 0;
+            const isDownbeat = nextMetro % getBeatsPerBar(curSong.timeSignature) === 0;
             audioEngine.playMetronomeClick(isDownbeat, curMix.metronome, startAt);
           }
         }
@@ -611,10 +612,10 @@ export function App() {
         setTranspose((t) => Math.max(-6, t - 1));
       } else if (e.code === 'ArrowRight') {
         e.preventDefault();
-        seekBeat(beatRef.current + songRef.current.timeSignature[0]);
+        seekBeat(beatRef.current + getBeatsPerBar(songRef.current.timeSignature));
       } else if (e.code === 'ArrowLeft') {
         e.preventDefault();
-        seekBeat(beatRef.current - songRef.current.timeSignature[0]);
+        seekBeat(beatRef.current - getBeatsPerBar(songRef.current.timeSignature));
       } else if (e.key.toLowerCase() === 'l') {
         setLoopEnabled((v) => !v);
       }
@@ -943,8 +944,8 @@ export function App() {
     }
   };
 
-  const currentBar = Math.floor(currentBeat / song.timeSignature[0]) + 1;
-  const totalBars = Math.max(1, Math.ceil(song.totalBeats / song.timeSignature[0]));
+  const currentBar = Math.floor(currentBeat / getBeatsPerBar(song.timeSignature)) + 1;
+  const totalBars = Math.max(1, Math.ceil(song.totalBeats / getBeatsPerBar(song.timeSignature)));
   const hasRealStems = stemNames.piano !== null || stemNames.band !== null;
 
   return (
@@ -1083,7 +1084,7 @@ export function App() {
           <button
             type="button"
             className="icon-btn"
-            onClick={() => seekBeat(currentBeat - song.timeSignature[0])}
+            onClick={() => seekBeat(currentBeat - getBeatsPerBar(song.timeSignature))}
             title="Previous bar (←)"
           >
             <ChevronLeft size={18} />
@@ -1099,7 +1100,7 @@ export function App() {
           <button
             type="button"
             className="icon-btn"
-            onClick={() => seekBeat(currentBeat + song.timeSignature[0])}
+            onClick={() => seekBeat(currentBeat + getBeatsPerBar(song.timeSignature))}
             title="Next bar (→)"
           >
             <ChevronRight size={18} />

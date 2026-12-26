@@ -437,18 +437,18 @@ _CHORD_TEMPLATES: list[tuple[str, tuple[int, ...], float]] = [
     ("sus4", (0, 5, 7), 0.09),
     ("sus2", (0, 2, 7), 0.12),
     ("7sus4", (0, 5, 7, 10), 0.12),
-    ("6", (0, 4, 7, 9), 0.12),
-    ("m6", (0, 3, 7, 9), 0.12),
-    ("6/9", (0, 4, 7, 9, 2), 0.16),
-    ("add9", (0, 2, 4, 7), 0.13),
-    ("maj9", (0, 4, 7, 11, 2), 0.14),
-    ("m9", (0, 3, 7, 10, 2), 0.13),
-    ("9", (0, 4, 7, 10, 2), 0.13),
-    ("m11", (0, 3, 7, 10, 2, 5), 0.19),
-    ("11", (0, 4, 7, 10, 2, 5), 0.20),
-    ("13", (0, 4, 7, 10, 2, 9), 0.20),
-    ("7b9", (0, 4, 7, 10, 1), 0.22),
-    ("7#9", (0, 4, 7, 10, 3), 0.22),
+    ("6", (0, 4, 7, 9), 0.16),
+    ("m6", (0, 3, 7, 9), 0.16),
+    ("6/9", (0, 4, 7, 9, 2), 0.28),
+    ("add9", (0, 2, 4, 7), 0.18),
+    ("maj9", (0, 4, 7, 11, 2), 0.21),
+    ("m9", (0, 3, 7, 10, 2), 0.20),
+    ("9", (0, 4, 7, 10, 2), 0.20),
+    ("m11", (0, 3, 7, 10, 2, 5), 0.34),
+    ("11", (0, 4, 7, 10, 2, 5), 0.36),
+    ("13", (0, 4, 7, 10, 2, 9), 0.36),
+    ("7b9", (0, 4, 7, 10, 1), 0.32),
+    ("7#9", (0, 4, 7, 10, 3), 0.32),
 ]
 
 _MAJOR_SCALE_INTERVALS = {0, 2, 4, 5, 7, 9, 11}
@@ -665,8 +665,14 @@ def _infer_bar_chords(
         b, norm_pc, bass_pc, _ = windows[t]
         root_pc, quality = state_meta[state_idx]
         slash_bass: int | None = None
-        if bass_pc is not None and bass_pc != root_pc and norm_pc[bass_pc] >= 0.08:
-            slash_bass = bass_pc
+        if bass_pc is not None and bass_pc != root_pc:
+            bass_share = norm_pc[bass_pc]
+            chord_ivs = next((ivs for q, ivs, _ in _CHORD_TEMPLATES if q == quality), (0, 4, 7))
+            chord_pcs = {(root_pc + iv) % 12 for iv in chord_ivs}
+            is_chord_tone = bass_pc in chord_pcs
+            is_diatonic = scale_pcs is not None and bass_pc in scale_pcs
+            if (is_chord_tone and bass_share >= 0.12) or (is_diatonic and bass_share >= 0.17) or bass_share >= 0.26:
+                slash_bass = bass_pc
 
         # Merge consecutive identical chords inside the same bar for clean sheet music
         if (
@@ -802,11 +808,12 @@ def _polish_chords_with_gemini(
 
 
 def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
-    """Merge micro-retriggered fragments of the same sustained pitch.
+    """Merge shattered sustained notes and collapse rapid machine-gun stutter bursts.
 
-    Only merges genuine decaying reverb/shimmer fragments that follow within
-    45ms AND are strictly softer than the struck note so fast repeated 16th-note
-    hits and chords are never swallowed.
+    On lush piano+strings/pad recordings or Demucs stems, Transkun frequently splits
+    a held note into 3–15 rapid same-pitch fragments (40–110ms apart) with wobbling
+    velocity. Real human piano re-strikes have either a clear release gap (>= 45ms)
+    with playable IOI (>= 120ms) or a sharp louder re-attack (+10 velocity).
     """
     by_pitch: dict[int, list[dict]] = {}
     for rn in inst_notes:
@@ -815,16 +822,53 @@ def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
     merged: list[dict] = []
     for pitch_notes in by_pitch.values():
         pitch_notes.sort(key=lambda x: x["start"])
-        cur = dict(pitch_notes[0])
-        for nxt in pitch_notes[1:]:
+
+        # Step 1: Collapse rapid machine-gun stutter bursts (>= 3 hits with IOI <= 125ms)
+        # into one clean sustained note (keeps median-ish velocity so faint wobbles stay soft).
+        deburst: list[dict] = []
+        i = 0
+        n = len(pitch_notes)
+        while i < n:
+            j = i + 1
+            while j < n:
+                ioi = pitch_notes[j]["start"] - pitch_notes[j - 1]["start"]
+                gap = pitch_notes[j]["start"] - pitch_notes[j - 1]["end"]
+                if ioi <= 0.125 and gap <= 0.085:
+                    j += 1
+                else:
+                    break
+            run_len = j - i
+            if run_len >= 3:
+                run = pitch_notes[i:j]
+                vels = sorted(int(r["velocity"]) for r in run)
+                rep_vel = vels[min(len(vels) - 1, int(len(vels) * 0.65))]
+                deburst.append(
+                    {
+                        "pitch": run[0]["pitch"],
+                        "start": run[0]["start"],
+                        "end": max(r["end"] for r in run),
+                        "velocity": rep_vel,
+                    }
+                )
+            else:
+                deburst.extend(dict(r) for r in pitch_notes[i:j])
+            i = j
+
+        # Step 2: Merge adjacent/overlapping tail fragments of the same sustained note
+        cur = dict(deburst[0])
+        for nxt in deburst[1:]:
             gap = nxt["start"] - cur["end"]
+            ioi = nxt["start"] - cur["start"]
             nxt_dur = nxt["end"] - nxt["start"]
-            is_tail_continuation = (
-                gap <= 0.045
-                and nxt["velocity"] <= cur["velocity"] - 3
-                and (nxt_dur <= 0.14 or gap <= -0.005)
+            is_overlap_or_microgap = gap <= 0.035 and nxt["velocity"] <= cur["velocity"] + 9
+            is_tail_fragment = (
+                gap <= 0.075
+                and (
+                    (ioi <= 0.115 and nxt["velocity"] <= cur["velocity"] + 6)
+                    or (nxt["velocity"] <= cur["velocity"] - 6 and nxt_dur <= 0.16)
+                )
             )
-            if is_tail_continuation:
+            if is_overlap_or_microgap or is_tail_fragment:
                 cur["end"] = max(cur["end"], nxt["end"])
                 cur["velocity"] = max(cur["velocity"], nxt["velocity"])
             else:
@@ -836,11 +880,11 @@ def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
     return merged
 
 
-def _filter_synth_bleed_notes(inst_notes: list[dict]) -> list[dict]:
-    """Remove extreme ultra-high shimmer/bell artifacts mistaken for piano.
+def _filter_synth_bleed_notes(inst_notes: list[dict], aggressive: bool = True) -> list[dict]:
+    """Remove ultra-high shimmer artifacts and faint simultaneous pad/overtone bleed.
 
-    Intentionally conservative so high piano melodies, sparkling arpeggios,
-    and soft upper-register chord extensions are never dropped.
+    Preserves clean piano melodies, sparkling arpeggios, and intentional upper
+    extensions while stripping faint harmonic ghosts hiding under louder chords.
     """
     if not inst_notes:
         return inst_notes
@@ -850,32 +894,48 @@ def _filter_synth_bleed_notes(inst_notes: list[dict]) -> list[dict]:
         p = rn["pitch"]
         dur = rn["end"] - rn["start"]
         vel = rn["velocity"]
-        if p >= 92 and vel < 20 and dur < 0.10:
+
+        # Drop extreme faint ultra-high sparkle dust (e.g., G6+/C7+ overtones)
+        if p >= 92 and vel < 24 and dur < 0.14:
             continue
-        if p >= 90 and dur < 0.16 and vel < 28:
-            # Drop only genuinely faint tight semitone/whole-tone overtone clusters
-            has_close_neighbor = False
-            for j, other in enumerate(inst_notes):
-                if j == idx:
+
+        if aggressive:
+            # Drop short, very faint notes masked under a much louder simultaneous hit
+            if vel < 24 and dur < 0.09:
+                loud_simul = any(
+                    j != idx
+                    and abs(other["start"] - rn["start"]) <= 0.07
+                    and other["velocity"] >= vel + 24
+                    for j, other in enumerate(inst_notes)
+                )
+                if loud_simul:
                     continue
-                if abs(other["start"] - rn["start"]) > 0.06:
+
+            if p >= 88 and dur < 0.22 and vel < 34:
+                has_close_neighbor = any(
+                    j != idx
+                    and abs(other["start"] - rn["start"]) <= 0.07
+                    and 1 <= abs(other["pitch"] - p) <= 2
+                    and other["velocity"] >= vel + 8
+                    for j, other in enumerate(inst_notes)
+                )
+                if has_close_neighbor:
                     continue
-                if 1 <= abs(other["pitch"] - p) <= 2 and other["velocity"] >= vel + 10:
-                    has_close_neighbor = True
-                    break
-            if has_close_neighbor:
-                continue
         cleaned.append(rn)
     return cleaned
 
 
 def _detect_song_type(y, sr: int) -> tuple[Literal["solo_piano", "full_band"], dict]:
-    """Fast (~1-2s) HPSS + spectral-flatness router: solo_piano vs full_band."""
+    """Fast (~1-2s) HPSS + flatness + onset-crest router: solo_piano vs full_band.
+
+    Also catches drumless orchestral/ambient piano+strings ballads (low percRatio
+    but thick sustained pad energy that flattens hammer-onset crest factor).
+    """
     import librosa
     import numpy as np
 
     if y is None or len(y) == 0 or sr <= 0:
-        return "full_band", {"percRatio": 0.0, "flatness": 0.0, "reason": "empty_audio"}
+        return "full_band", {"percRatio": 0.0, "flatness": 0.0, "onsetCrest": 0.0, "reason": "empty_audio"}
 
     # Analyze the loudest 20-second window (skips quiet intros/outros & keeps CPU cost tiny)
     win_len = min(len(y), int(20 * sr))
@@ -899,17 +959,30 @@ def _detect_song_type(y, sr: int) -> tuple[Literal["solo_piano", "full_band"], d
     perc_ratio = rms_perc / (rms_harm + rms_perc + 1e-8)
     flatness = float(np.median(librosa.feature.spectral_flatness(y=clip)))
 
-    is_full_band = perc_ratio >= 0.28 or flatness >= 0.012
+    onset_env = librosa.onset.onset_strength(y=clip, sr=sr)
+    if onset_env.size > 0:
+        onset_med = float(np.median(onset_env)) + 1e-6
+        onset_p95 = float(np.percentile(onset_env, 95))
+        onset_crest = onset_p95 / onset_med
+    else:
+        onset_crest = 10.0
+
+    # Solo piano has sharp hammer spikes (high crest) and low noise floor.
+    # Full-band / drumless strings+pad tracks have either drums, noise, or flat pad envelopes.
+    has_drums_or_noise = perc_ratio >= 0.28 or flatness >= 0.012
+    has_dense_pad = onset_crest < 2.65 and flatness >= 0.004
+    is_full_band = has_drums_or_noise or has_dense_pad
     chosen: Literal["solo_piano", "full_band"] = "full_band" if is_full_band else "solo_piano"
     return chosen, {
         "percRatio": round(perc_ratio, 4),
         "flatness": round(flatness, 5),
+        "onsetCrest": round(onset_crest, 3),
         "chosen": chosen,
     }
 
 
 def _filter_cqt_ghost_notes(inst_notes: list[dict], reference_wav: Path) -> list[dict]:
-    """Cross-check only extreme near-silent micro-blips against transcribed WAV CQT.
+    """Cross-check weak/short candidate ghosts against transcribed WAV CQT.
 
     Checks ``reference_wav`` (the actual harmonic mix fed to Transkun, NOT just
     ``piano.wav``) because htdemucs_6s frequently routes soft piano chords and
@@ -945,9 +1018,9 @@ def _filter_cqt_ghost_notes(inst_notes: list[dict], reference_wav: Path) -> list
             p = rn["pitch"]
             dur = rn["end"] - rn["start"]
             vel = rn["velocity"]
-            # Only verify ultra-weak short blips; never discard real high or sustained notes
-            is_extreme = vel < 18 and dur < 0.05
-            if not is_extreme or not (21 <= p <= 108):
+            # Only verify weak short blips; never discard real loud or sustained notes
+            is_candidate = vel < 24 and dur < 0.085
+            if not is_candidate or not (21 <= p <= 108):
                 kept.append(rn)
                 continue
             f0 = max(0, min(n_frames - 1, int((rn["start"] - 0.02) * fps)))
@@ -955,7 +1028,7 @@ def _filter_cqt_ghost_notes(inst_notes: list[dict], reference_wav: Path) -> list
             bin_idx = p - 21
             peak_e = float(np.max(cqt[bin_idx, f0:f1]))
             local_med = float(np.median(cqt[:, f0:f1])) + 1e-8
-            if peak_e < max(global_med * 0.22, local_med * 0.18):
+            if peak_e < max(global_med * 0.28, local_med * 0.24):
                 continue
             kept.append(rn)
         return kept
@@ -1090,20 +1163,23 @@ def _build_harmonic_mix(stem_dir: Path, out_wav: Path) -> Path | None:
     other_rms = _wav_rms(other_p)
     guitar_rms = _wav_rms(guitar_p)
 
-    # Detect when htdemucs_6s likely misrouted keys into other/guitar
+    # Detect when htdemucs_6s likely misrouted keys into other/guitar vs when piano stem is already strong
     other_ratio = other_rms / (piano_rms + 1e-6) if other_rms > 0 else 0.0
     guitar_ratio = guitar_rms / (piano_rms + 1e-6) if guitar_rms > 0 else 0.0
     piano_weak = piano_rms < 0.015 or other_ratio > 2.2 or guitar_ratio > 2.8
+    piano_strong = piano_rms >= 0.025 and other_ratio <= 1.8 and guitar_ratio <= 2.2
 
     weighted_stems: list[tuple[Path, float]] = []
     if piano_p.exists():
-        weighted_stems.append((piano_p, 1.65))
+        weighted_stems.append((piano_p, 1.80 if piano_strong else 1.65))
     if other_p.exists():
-        weighted_stems.append((other_p, 1.05 if piano_weak else 0.78))
+        # When piano.wav is strong, keep other.wav subtle (0.22x) so strings/pads don't cause shatter bursts
+        other_gain = 0.95 if piano_weak else (0.22 if piano_strong else 0.45)
+        weighted_stems.append((other_p, other_gain))
     if bass_p.exists():
-        weighted_stems.append((bass_p, 0.30))
-    if guitar_p.exists() and (piano_weak or guitar_ratio > 1.8):
-        weighted_stems.append((guitar_p, 0.35 if piano_weak else 0.18))
+        weighted_stems.append((bass_p, 0.25 if piano_weak else 0.16))
+    if guitar_p.exists() and (piano_weak or guitar_ratio > 2.2):
+        weighted_stems.append((guitar_p, 0.30 if piano_weak else 0.14))
 
     if not weighted_stems:
         return None
@@ -1285,6 +1361,37 @@ def _separate_full_band(
     return norm_wav, None, None
 
 
+def _detect_time_signature_from_notes(notes: list[dict]) -> list[int]:
+    """Detect compound triple feel (12/8) vs simple duple (4/4) from beat-fractional onsets.
+
+    Compares how closely note onsets align to triplet subdivisions (1/3, 2/3)
+    versus duple subdivisions (1/4, 1/2, 3/4) within each tracked beat.
+    Conservative threshold so straight 4/4 pop/worship stays 4/4.
+    """
+    if len(notes) < 20:
+        return [4, 4]
+    triple_hits = 0.0
+    duple_hits = 0.0
+    for n in notes:
+        if n.get("isGrace"):
+            continue
+        frac = float(n["startBeat"]) % 1.0
+        # Ignore strong downbeats/on-beats since both meters share 0.0 / 1.0
+        if frac < 0.14 or frac > 0.86:
+            continue
+        w = max(0.2, float(n.get("velocity", 64)) / 100.0)
+        d_triple = min(abs(frac - (1.0 / 3.0)), abs(frac - (2.0 / 3.0)))
+        d_duple = min(abs(frac - 0.5), abs(frac - 0.25), abs(frac - 0.75))
+        if d_triple <= 0.075 and d_triple < d_duple:
+            triple_hits += w
+        elif d_duple <= 0.075 and d_duple < d_triple:
+            duple_hits += w
+    total = triple_hits + duple_hits
+    if total >= 8.0 and triple_hits > duple_hits * 1.45:
+        return [12, 8]
+    return [4, 4]
+
+
 def _run_transcription_pipeline(
     audio_path: Path,
     title: str,
@@ -1341,9 +1448,9 @@ def _run_transcription_pipeline(
     raw_notes_sec: list[dict] = []
     pedal_intervals: list[tuple[float, float]] = []
 
-    # Preserve quiet inner voicings & 18–55ms grace notes while dropping only dead noise dust.
-    min_vel = 1 if resolved_type == "solo_piano" else 6
-    min_dur = 0.018
+    # Drop faint ghost/reverb dust while keeping real inner voicings & 35–55ms grace notes.
+    min_vel = 14 if resolved_type == "solo_piano" else 20
+    min_dur = 0.035 if resolved_type == "solo_piano" else 0.048
 
     for inst in pm.instruments:
         if inst.is_drum:
@@ -1360,16 +1467,17 @@ def _run_transcription_pipeline(
                 {
                     "pitch": int(n.pitch),
                     "start": float(n.start),
-                    "end": max(float(n.start) + 0.018, float(n.end)),
+                    "end": max(float(n.start) + min_dur, float(n.end)),
                     "velocity": vel,
                 }
             )
-        # Merge sustained notes split into rapid same-pitch hits by reverb/shimmer
+        # Collapse shattered sustained notes & rapid machine-gun stutter bursts first
         inst_notes = _merge_retriggered_notes(inst_notes)
-        # Remove only extreme ultra-high shimmer artifacts mistaken for piano
-        if resolved_type != "solo_piano":
-            inst_notes = _filter_synth_bleed_notes(inst_notes)
-        # Conservative CQT check against the actual transcribed mix (tx_wav), NOT just piano.wav
+        # Remove ultra-high shimmer & faint simultaneous pad/overtone bleed
+        inst_notes = _filter_synth_bleed_notes(
+            inst_notes, aggressive=(resolved_type != "solo_piano")
+        )
+        # Verify weak/short candidate ghosts against the actual transcribed mix CQT
         if resolved_type == "full_band" and piano_wav is not None:
             inst_notes = _filter_cqt_ghost_notes(inst_notes, tx_wav)
         _tag_grace_notes(inst_notes)
@@ -1381,12 +1489,12 @@ def _run_transcription_pipeline(
     raw_notes: list[dict] = []
     for rn in raw_notes_sec:
         s_sec = max(0.0, float(rn["start"]))
-        e_sec = max(s_sec + 0.018, float(rn["end"]))
+        e_sec = max(s_sec + 0.03, float(rn["end"]))
         sus_end_sec = max(e_sec, float(rn.get("sustain_end", e_sec)))
         s_beat = sec_to_beat(s_sec)
         e_beat = sec_to_beat(e_sec)
         sus_end_beat = sec_to_beat(sus_end_sec)
-        d_beat = max(0.03, e_beat - s_beat)
+        d_beat = max(0.04, e_beat - s_beat)
         sus_beat = max(d_beat, sus_end_beat - s_beat)
         raw_notes.append(
             {
@@ -1408,6 +1516,7 @@ def _run_transcription_pipeline(
         default=16.0,
     )
     total_beats = int(math.ceil(max(max_beat, sec_to_beat(audio_dur)) / 4.0) * 4)
+    time_sig = _detect_time_signature_from_notes(notes)
     key_pc, key_minor = _detect_key(notes, total_beats)
     chords = _infer_bar_chords(notes, total_beats, 4, key_pc=key_pc, key_minor=key_minor)
     chords = _polish_chords_with_gemini(chords, notes, key_pc, key_minor, total_beats)
@@ -1426,7 +1535,7 @@ def _run_transcription_pipeline(
         "title": title,
         "artist": f"{engine_label} ({resolved_type})",
         "bpm": bpm,
-        "timeSignature": [4, 4],
+        "timeSignature": time_sig,
         "keyPc": int(key_pc),
         "keyMinor": bool(key_minor),
         "totalBeats": total_beats,
@@ -1602,7 +1711,7 @@ def fastapi_app():
             "ok": True,
             "engine": "transkun-v2-aug" if v2_aug_ready else "transkun-v2",
             "v2AugLoaded": v2_aug_ready,
-            "version": 12,
+            "version": 13,
             "asyncJobs": True,
             "asyncYouTube": True,
             "exactBeatMap": True,
@@ -1612,6 +1721,9 @@ def fastapi_app():
             "maestroNorm": True,
             "adaptiveStemMix": True,
             "fixedGhostFilter": True,
+            "stutterCollapse": True,
+            "cleanChords": True,
+            "compoundMeter": True,
             "geminiPolish": bool(os.getenv("GEMINI_API_KEY", "").strip()),
             "modes": ["auto", "full_band", "full_mix", "solo_piano"],
         }
