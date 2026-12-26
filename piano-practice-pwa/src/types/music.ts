@@ -1,5 +1,7 @@
 export type Hand = 'L' | 'R';
 
+export type FingerNumber = 1 | 2 | 3 | 4 | 5;
+
 export type ViewMode = 'split' | 'sheet' | 'roll';
 
 export type KeyboardRange = 'fit' | '49' | '61' | '88';
@@ -18,6 +20,8 @@ export interface NoteEvent {
   velocity: number;
   /** Assigned hand for visual color-coding & LH/RH muting */
   hand: Hand;
+  /** Optional explicit piano finger number (1=thumb .. 5=pinky) */
+  finger?: FingerNumber;
   /** Optional exact start time in audio seconds for zero-drift MP3 sync */
   startSec?: number;
   /** Optional exact key-press duration in audio seconds */

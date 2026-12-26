@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { KeyLayout } from '../music/pianoLayout';
-import type { SongData } from '../types/music';
+import type { FingerNumber, SongData } from '../types/music';
 import { keyPreferFlats, midiToNoteName, transposePc } from '../music/theory';
 
 interface PianoRollCanvasProps {
@@ -10,6 +10,8 @@ interface PianoRollCanvasProps {
   keyLayouts: KeyLayout[];
   muteLH: boolean;
   muteRH: boolean;
+  fingerByNoteId: Map<string, FingerNumber>;
+  showFingerings: boolean;
   onScrubBeat: (nextBeat: number) => void;
 }
 
@@ -22,6 +24,8 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
   keyLayouts,
   muteLH,
   muteRH,
+  fingerByNoteId,
+  showFingerings,
   onScrubBeat,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -36,6 +40,23 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
 
   const [isDragging, setIsDragging] = useState(false);
   const [showHint, setShowHint] = useState(true);
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const nextW = Math.round(el.clientWidth);
+      const nextH = Math.round(el.clientHeight);
+      setCanvasSize((prev) =>
+        prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }
+      );
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const layoutByMidi = useRef<Map<number, KeyLayout>>(new Map());
   layoutByMidi.current = new Map(keyLayouts.map((k) => [k.midi, k]));
@@ -194,13 +215,54 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
         ctx.stroke();
       }
 
-      // Note label inside taller bars
-      if (h >= 18 && w >= 16) {
+      const cx = x + w / 2;
+      const visTop = Math.max(topY, 0);
+      const visBottom = Math.min(bottomY, hitY);
+      const visH = Math.max(0, visBottom - visTop);
+      const finger = showFingerings ? fingerByNoteId.get(note.id) : undefined;
+      const noteName = midiToNoteName(midi, preferFlats).replace(/\d+$/, '');
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      if (finger && visH >= 12 && w >= 9) {
+        const badgeRadius = Math.min(9, Math.max(5.5, w * 0.42));
+        // Anchor finger badge near the keyboard hit edge so sustained chords stay readable
+        const canStackName = visH >= 34 && w >= 15;
+        const badgeY = canStackName
+          ? visBottom - badgeRadius - 3.5
+          : Math.max(visTop + badgeRadius + 1, Math.min(visBottom - badgeRadius - 1, (visTop + visBottom) / 2));
+
+        if (canStackName) {
+          ctx.fillStyle = isMuted ? 'rgba(255,255,255,0.45)' : '#11110e';
+          ctx.font = `bold ${w >= 20 ? 10.5 : 8.5}px system-ui, sans-serif`;
+          ctx.fillText(noteName, cx, badgeY - badgeRadius - 8.5);
+        }
+
+        if (visH >= 15 && w >= 10) {
+          // Crisp dark circular badge for unmistakable 1-5 finger numbering
+          ctx.fillStyle = isMuted ? 'rgba(20, 20, 17, 0.55)' : 'rgba(17, 17, 14, 0.88)';
+          ctx.beginPath();
+          ctx.arc(cx, badgeY, badgeRadius, 0, Math.PI * 2);
+          ctx.fill();
+          if (isActive && !isMuted) {
+            ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+          }
+          ctx.fillStyle = isMuted ? 'rgba(255,255,255,0.5)' : '#f7f2e7';
+          ctx.font = `800 ${Math.max(8, Math.min(11, badgeRadius * 1.4))}px system-ui, sans-serif`;
+          ctx.fillText(String(finger), cx, badgeY + 0.4);
+        } else {
+          ctx.fillStyle = isMuted ? 'rgba(255,255,255,0.45)' : '#11110e';
+          ctx.font = '800 9px system-ui, sans-serif';
+          ctx.fillText(String(finger), cx, (visTop + visBottom) / 2 + 0.3);
+        }
+      } else if (visH >= 18 && w >= 16) {
+        // Note label inside taller bars when fingerings are hidden
         ctx.fillStyle = isMuted ? 'rgba(255,255,255,0.45)' : '#11110e';
         ctx.font = 'bold 10px system-ui, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(midiToNoteName(midi, preferFlats).replace(/\d+$/, ''), x + w / 2, topY + h / 2);
+        ctx.fillText(noteName, cx, (visTop + visBottom) / 2);
       }
     }
 
@@ -212,7 +274,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     ctx.shadowBlur = 0;
 
     ctx.restore();
-  }, [song, currentBeat, transposeSemitones, keyLayouts, muteLH, muteRH]);
+  }, [song, currentBeat, transposeSemitones, keyLayouts, muteLH, muteRH, fingerByNoteId, showFingerings, canvasSize]);
 
   return (
     <div

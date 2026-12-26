@@ -1,11 +1,13 @@
 import React from 'react';
 import type { KeyLayout } from '../music/pianoLayout';
-import type { Hand } from '../types/music';
+import type { FingerNumber, Hand } from '../types/music';
 import { midiToNoteName } from '../music/theory';
 
 interface DigitalPianoProps {
   keyLayouts: KeyLayout[];
   activeHandsByMidi: Map<number, Hand>;
+  activeFingersByMidi: Map<number, FingerNumber>;
+  showFingerings: boolean;
   preferFlats: boolean;
   onPressKey: (midi: number) => void;
 }
@@ -13,6 +15,8 @@ interface DigitalPianoProps {
 export const DigitalPiano: React.FC<DigitalPianoProps> = ({
   keyLayouts,
   activeHandsByMidi,
+  activeFingersByMidi,
+  showFingerings,
   preferFlats,
   onPressKey,
 }) => {
@@ -23,6 +27,7 @@ export const DigitalPiano: React.FC<DigitalPianoProps> = ({
     <div className="piano-bed" role="group" aria-label="Digital Piano Keyboard">
       {whiteKeys.map((k) => {
         const hand = activeHandsByMidi.get(k.midi);
+        const finger = showFingerings ? activeFingersByMidi.get(k.midi) : undefined;
         const isC = k.midi % 12 === 0;
         return (
           <button
@@ -36,12 +41,14 @@ export const DigitalPiano: React.FC<DigitalPianoProps> = ({
             }}
             aria-label={midiToNoteName(k.midi, preferFlats)}
           >
+            {finger && <span className={`key-finger white-finger ${isC ? 'above-c' : ''}`}>{finger}</span>}
             {isC && <span className="key-label">{midiToNoteName(k.midi, preferFlats)}</span>}
           </button>
         );
       })}
       {blackKeys.map((k) => {
         const hand = activeHandsByMidi.get(k.midi);
+        const finger = showFingerings ? activeFingersByMidi.get(k.midi) : undefined;
         return (
           <button
             key={k.midi}
@@ -53,7 +60,9 @@ export const DigitalPiano: React.FC<DigitalPianoProps> = ({
               onPressKey(k.midi);
             }}
             aria-label={midiToNoteName(k.midi, preferFlats)}
-          />
+          >
+            {finger && <span className="key-finger black-finger">{finger}</span>}
+          </button>
         );
       })}
     </div>

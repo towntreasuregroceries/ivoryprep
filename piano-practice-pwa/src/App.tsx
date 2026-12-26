@@ -25,10 +25,11 @@ import {
   X,
 } from 'lucide-react';
 import { DEMO_REPERTOIRE } from './data/repertoire';
-import type { Hand, KeyboardRange, SongData, StemMix, ViewMode } from './types/music';
+import type { FingerNumber, Hand, KeyboardRange, SongData, StemMix, ViewMode } from './types/music';
 import { audioEngine } from './music/audioEngine';
 import { stemPlayer, type StemSlot } from './music/stemAudioPlayer';
 import { parseMidiFile } from './music/midiParser';
+import { computeSongFingerings } from './music/fingering';
 import { beatToSec, noteStartSec, secToBeat } from './music/timing';
 import {
   ALL_KEY_PCS,
@@ -136,6 +137,7 @@ export function App() {
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [loopStartBeat, setLoopStartBeat] = useState(0);
   const [loopEndBeat, setLoopEndBeat] = useState(8);
+  const [showFingerings, setShowFingerings] = useState(true);
   const [mix, setMix] = useState<StemMix>(DEFAULT_MIX);
 
   const [showMixer, setShowMixer] = useState(false);
@@ -631,15 +633,24 @@ export function App() {
     [bounds.minMidi, bounds.maxMidi]
   );
 
-  const activeHandsByMidi = useMemo(() => {
-    const map = new Map<number, Hand>();
+  const fingerByNoteId = useMemo(
+    () => computeSongFingerings(song.notes, transpose),
+    [song.notes, transpose]
+  );
+
+  const { activeHandsByMidi, activeFingersByMidi } = useMemo(() => {
+    const hands = new Map<number, Hand>();
+    const fingers = new Map<number, FingerNumber>();
     for (const note of song.notes) {
       if (currentBeat >= note.startBeat && currentBeat < note.startBeat + note.durationBeats) {
-        map.set(note.pitch + transpose, note.hand);
+        const midi = note.pitch + transpose;
+        hands.set(midi, note.hand);
+        const f = fingerByNoteId.get(note.id);
+        if (f) fingers.set(midi, f);
       }
     }
-    return map;
-  }, [song.notes, currentBeat, transpose]);
+    return { activeHandsByMidi: hands, activeFingersByMidi: fingers };
+  }, [song.notes, currentBeat, transpose, fingerByNoteId]);
 
   const activeChord = useMemo(() => {
     return (
@@ -918,8 +929,8 @@ export function App() {
   const handleCopyForColab = async () => {
     if (!parsedYt) return;
     try {
-      await navigator.clipboard.writeText(`YOUTUBE_URLS = ["${parsedYt.normalizedUrl}"]`);
-      showToast('Copied YOUTUBE_URLS for Colab!');
+      await navigator.clipboard.writeText(parsedYt.normalizedUrl);
+      showToast('Copied YouTube URL — paste into YOUTUBE_URL in Colab!');
     } catch {
       showToast('Copy failed — copy the link manually.');
     }
@@ -1039,6 +1050,8 @@ export function App() {
               keyLayouts={keyLayouts}
               muteLH={mix.muteLH}
               muteRH={mix.muteRH}
+              fingerByNoteId={fingerByNoteId}
+              showFingerings={showFingerings}
               onScrubBeat={seekBeat}
             />
           </section>
@@ -1049,6 +1062,8 @@ export function App() {
           <DigitalPiano
             keyLayouts={keyLayouts}
             activeHandsByMidi={activeHandsByMidi}
+            activeFingersByMidi={activeFingersByMidi}
+            showFingerings={showFingerings}
             preferFlats={preferFlats}
             onPressKey={(midi) => audioEngine.playPianoNote(midi, 0.7, 96, 0.85)}
           />
@@ -1160,8 +1175,17 @@ export function App() {
           <span className="speed-val">{Math.round(tempoScale * 100)}%</span>
         </div>
 
-        {/* Loop + Keyboard Size */}
+        {/* Loop + Fingering + Keyboard Size */}
         <div className="transport-right">
+          <button
+            type="button"
+            className={`pill-toggle ${showFingerings ? 'active' : ''}`}
+            aria-pressed={showFingerings}
+            onClick={() => setShowFingerings((v) => !v)}
+            title="Show/hide piano finger numbers (1=thumb .. 5=pinky) on note roll & keys"
+          >
+            1–5
+          </button>
           <button
             type="button"
             className={`pill-toggle ${loopEnabled ? 'active' : ''}`}
