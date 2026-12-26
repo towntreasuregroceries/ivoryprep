@@ -57,12 +57,12 @@ image = (
         "torchaudio>=2.2.0,<2.6.0",
     )
     .run_commands(
-        "mkdir -p /opt/models/transkun_v2_aug && ("
-        f"gdown --id {TRANSKUN_V2_AUG_GDRIVE_ID} -O /tmp/tk_v2_aug.zip && "
+        "mkdir -p /opt/models/transkun_v2_aug && "
+        f"gdown https://drive.google.com/uc?id={TRANSKUN_V2_AUG_GDRIVE_ID} -O /tmp/tk_v2_aug.zip && "
         "unzip -q -o /tmp/tk_v2_aug.zip -d /opt/models/transkun_v2_aug && "
         "rm -f /tmp/tk_v2_aug.zip && "
-        "echo 'Transkun V2 Aug downloaded'"
-        ") || echo 'WARNING: Transkun V2 Aug download failed; falling back to built-in checkpoint'"
+        f"test \"$(sha256sum /opt/models/transkun_v2_aug/*/checkpoint.pt | awk '{{print $1}}')\" = \"{TRANSKUN_V2_AUG_SHA256}\" && "
+        "echo 'Transkun V2 Aug downloaded and SHA-256 verified'"
     )
 )
 
