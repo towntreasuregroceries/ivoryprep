@@ -29,6 +29,7 @@ import type { Hand, KeyboardRange, SongData, StemMix, ViewMode } from './types/m
 import { audioEngine } from './music/audioEngine';
 import { stemPlayer, type StemSlot } from './music/stemAudioPlayer';
 import { parseMidiFile } from './music/midiParser';
+import { beatToSec, noteStartSec, secToBeat } from './music/timing';
 import {
   ALL_KEY_PCS,
   formatChordSymbol,
@@ -210,7 +211,10 @@ export function App() {
   const nextChordIdxRef = useRef(0);
   const lastMetroBeatRef = useRef<number>(-1);
 
-  const beatsToSec = useCallback((beat: number, bpm = songRef.current.bpm) => (beat / bpm) * 60, []);
+  const beatsToSec = useCallback(
+    (beat: number, targetSong = songRef.current) => beatToSec(beat, targetSong),
+    []
+  );
 
   // Precompute sorted playback notes with crisp CC64 sustain handling (no double-extension)
   const playbackNotes = useMemo(() => {
@@ -464,13 +468,13 @@ export function App() {
       const tempo = tempoScaleRef.current;
       const useStemClock = mode === 'song-plus-piano' && stemPlayer.hasAnyStem();
       const nowSongSec = readCurrentSongSec(useStemClock);
-      const secPerBeatSong = 60 / Math.max(1, curSong.bpm);
-      const nowBeat = nowSongSec / secPerBeatSong;
+      const nowBeat = secToBeat(nowSongSec, curSong);
+      const safeTempo = Math.max(0.25, tempo);
 
       // Loop & end-of-song handling
       const lp = loopRef.current;
       if (lp.enabled && lp.end > lp.start + 0.5 && nowBeat >= lp.end) {
-        const loopSec = lp.start * secPerBeatSong;
+        const loopSec = beatToSec(lp.start, curSong);
         audioEngine.stopAllVoices();
         resetSchedCursors(lp.start);
         anchorLocalClock(loopSec);
@@ -488,31 +492,37 @@ export function App() {
       }
 
       const horizonSongSec = nowSongSec + LOOKAHEAD_SEC * tempo;
-      const horizonBeat = horizonSongSec / secPerBeatSong;
-      const effectiveSecPerBeat = 60 / Math.max(1, curSong.bpm * tempo);
+      const horizonBeat = secToBeat(horizonSongSec, curSong);
       const curAudioTranspose = mode === 'piano-only' ? transposeRef.current : 0;
 
-      // Helper to convert a song beat to exact AudioContext hardware time
-      const beatToAudioTime = (beat: number): number => {
-        const deltaSongSec = beat * secPerBeatSong - nowSongSec;
-        return ctx.currentTime + deltaSongSec / Math.max(0.25, tempo);
-      };
+      // Helper to convert exact song seconds or musical beats to AudioContext hardware time
+      const secToAudioTime = (songSec: number): number =>
+        ctx.currentTime + (songSec - nowSongSec) / safeTempo;
+      const beatToAudioTime = (beat: number): number =>
+        secToAudioTime(beatToSec(beat, curSong));
 
-      // Schedule piano notes with exact AudioContext timestamps & bridged sustain pedal duration
+      // Schedule piano notes locked to exact audio seconds (0ms drift vs original.mp3)
       const notes = playbackNotesRef.current;
       let idx = nextNoteIdxRef.current;
-      while (idx < notes.length && notes[idx].note.startBeat <= horizonBeat) {
+      while (idx < notes.length) {
+        const nStartSec = noteStartSec(notes[idx].note, curSong);
+        if (nStartSec > horizonSongSec) break;
         const { note, effectiveSustainBeats, pedalHeld } = notes[idx++];
-        const startAt = beatToAudioTime(note.startBeat);
+        const startAt = secToAudioTime(nStartSec);
         if (startAt < ctx.currentTime - 0.06) continue;
         const isMuted = note.hand === 'L' ? curMix.muteLH : curMix.muteRH;
         const vol =
           (note.hand === 'L' ? curMix.pianoLH : curMix.pianoRH) *
           (useStemClock ? 0.58 : 1.0);
         if (!isMuted && vol > 0.01) {
+          const susEndFromBeats = beatToSec(note.startBeat + effectiveSustainBeats, curSong) - nStartSec;
+          const rawSusSec =
+            typeof note.sustainSec === 'number' && Number.isFinite(note.sustainSec) && curSong.pedalExtended
+              ? Math.min(note.sustainSec, Math.max(0.02, susEndFromBeats + 0.04))
+              : Math.max(0.02, susEndFromBeats);
           audioEngine.playPianoNote(
             note.pitch + curAudioTranspose,
-            effectiveSustainBeats * effectiveSecPerBeat,
+            rawSusSec / safeTempo,
             note.velocity,
             vol,
             startAt,
@@ -528,14 +538,16 @@ export function App() {
         let cIdx = nextChordIdxRef.current;
         while (cIdx < chords.length && chords[cIdx].startBeat <= horizonBeat) {
           const chord = chords[cIdx++];
-          const startAt = beatToAudioTime(chord.startBeat);
+          const chordStartSec = beatToSec(chord.startBeat, curSong);
+          const chordEndSec = beatToSec(chord.startBeat + chord.durationBeats, curSong);
+          const startAt = secToAudioTime(chordStartSec);
           if (startAt < ctx.currentTime - 0.08) continue;
           const rootPc = transposePc(chord.bassPc ?? chord.rootPc, curAudioTranspose);
           const pcs = getChordTonePcs(chord, curAudioTranspose);
           audioEngine.playBandPad(
             36 + rootPc,
             pcs,
-            chord.durationBeats * effectiveSecPerBeat,
+            Math.max(0.15, (chordEndSec - chordStartSec) / safeTempo),
             curMix.band,
             startAt
           );
@@ -543,7 +555,7 @@ export function App() {
         nextChordIdxRef.current = cIdx;
       }
 
-      // Schedule metronome clicks on the exact audio clock
+      // Schedule metronome clicks on the exact audio clock (aligned to real beatTimes)
       const horizonMetroBeat = Math.floor(horizonBeat);
       while (lastMetroBeatRef.current < horizonMetroBeat) {
         const nextMetro = lastMetroBeatRef.current + 1;
@@ -565,7 +577,7 @@ export function App() {
       const curSong = songRef.current;
       const mode = playbackModeRef.current;
       const useStemClock = mode === 'song-plus-piano' && stemPlayer.hasAnyStem();
-      const nowBeat = Math.min(curSong.totalBeats, (readCurrentSongSec(useStemClock) * curSong.bpm) / 60);
+      const nowBeat = Math.min(curSong.totalBeats, secToBeat(readCurrentSongSec(useStemClock), curSong));
       beatRef.current = nowBeat;
       setCurrentBeat(nowBeat);
       rafId = requestAnimationFrame(tickVisual);
@@ -717,7 +729,69 @@ export function App() {
     showToast(`Transcribed ${newSong.notes.length} notes from ${sourceLabel}!`);
   };
 
-  // Direct MP3 / WAV / M4A upload transcription via Modal /transcribe-file
+  const pollTranscriptionJob = async (
+    apiBase: string,
+    jobId: string,
+    modeLabel: string,
+    itemLabel: string,
+    sourceLabel: string
+  ) => {
+    const startedAt = Date.now();
+    let consecutiveNetworkErrors = 0;
+
+    while (true) {
+      const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+      const mins = Math.floor(elapsedSec / 60);
+      const secs = elapsedSec % 60;
+      const clock = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+      setTxStatus(`${modeLabel} "${itemLabel}"… (${clock} elapsed)`);
+
+      if (elapsedSec > 840) {
+        throw new Error('Transcription timed out after 14 minutes.');
+      }
+
+      await new Promise((r) => window.setTimeout(r, 4000));
+
+      let pollRes: Response;
+      try {
+        pollRes = await fetch(`${apiBase}/jobs/${encodeURIComponent(jobId)}`);
+        consecutiveNetworkErrors = 0;
+      } catch {
+        consecutiveNetworkErrors += 1;
+        if (consecutiveNetworkErrors >= 8) {
+          throw new Error('Lost connection to Modal server while checking job status.');
+        }
+        continue;
+      }
+
+      if (!pollRes.ok) {
+        throw new Error(`Job status check failed (HTTP ${pollRes.status}).`);
+      }
+
+      const pollData = (await pollRes.json()) as {
+        status: 'running' | 'done' | 'error';
+        detail?: string;
+        result?: {
+          song: SongData;
+          bandAudioBase64?: string;
+          pianoAudioBase64?: string;
+        };
+      };
+
+      if (pollData.status === 'running') {
+        continue;
+      }
+      if (pollData.status === 'error') {
+        throw new Error(pollData.detail || 'Transcription failed on the server.');
+      }
+      if (pollData.status === 'done' && pollData.result) {
+        await applyTranscriptionPayload(pollData.result, sourceLabel);
+        break;
+      }
+    }
+  };
+
+  // Direct MP3 / WAV / M4A upload transcription via Modal /transcribe-file-async
   const handleTranscribeAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -754,8 +828,6 @@ export function App() {
         throw new Error('Server did not return a job ID.');
       }
 
-      const startedAt = Date.now();
-      let consecutiveNetworkErrors = 0;
       const modeLabel =
         songType === 'auto'
           ? 'Auto-detecting mix & transcribing'
@@ -765,56 +837,7 @@ export function App() {
               ? 'Transcribing full mix'
               : 'Transcribing solo piano';
 
-      while (true) {
-        const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
-        const mins = Math.floor(elapsedSec / 60);
-        const secs = elapsedSec % 60;
-        const clock = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-        setTxStatus(`${modeLabel} "${file.name}"… (${clock} elapsed)`);
-
-        if (elapsedSec > 840) {
-          throw new Error('Transcription timed out after 14 minutes.');
-        }
-
-        await new Promise((r) => window.setTimeout(r, 4000));
-
-        let pollRes: Response;
-        try {
-          pollRes = await fetch(`${apiBase}/jobs/${encodeURIComponent(jobId)}`);
-          consecutiveNetworkErrors = 0;
-        } catch {
-          consecutiveNetworkErrors += 1;
-          if (consecutiveNetworkErrors >= 8) {
-            throw new Error('Lost connection to Modal server while checking job status.');
-          }
-          continue;
-        }
-
-        if (!pollRes.ok) {
-          throw new Error(`Job status check failed (HTTP ${pollRes.status}).`);
-        }
-
-        const pollData = (await pollRes.json()) as {
-          status: 'running' | 'done' | 'error';
-          detail?: string;
-          result?: {
-            song: SongData;
-            bandAudioBase64?: string;
-            pianoAudioBase64?: string;
-          };
-        };
-
-        if (pollData.status === 'running') {
-          continue;
-        }
-        if (pollData.status === 'error') {
-          throw new Error(pollData.detail || 'Transcription failed on the server.');
-        }
-        if (pollData.status === 'done' && pollData.result) {
-          await applyTranscriptionPayload(pollData.result, file.name);
-          break;
-        }
-      }
+      await pollTranscriptionJob(apiBase, jobId, modeLabel, file.name, file.name);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to transcribe audio file.';
       setYtError(msg);
@@ -825,7 +848,7 @@ export function App() {
     }
   };
 
-  // Immediate YouTube transcription via Modal /transcribe
+  // Async YouTube transcription via Modal /transcribe-async
   const handleTranscribeYouTubeNow = async (e: React.FormEvent) => {
     e.preventDefault();
     const parsed = parseYouTubeLink(ytInput);
@@ -849,60 +872,40 @@ export function App() {
     }
 
     setYtLoading(true);
-    setTxStatus(
-      songType === 'auto'
-        ? 'Downloading, auto-detecting mix & transcribing…'
-        : songType === 'full_band'
-          ? 'Downloading, blending harmonic stems & transcribing…'
-          : songType === 'full_mix'
-            ? 'Downloading & transcribing full mix…'
-            : 'Downloading & running Transkun V2 Aug transcription…'
-    );
+    setTxStatus('Queuing YouTube transcription on Modal…');
     try {
-      const res = await fetch(`${apiBase}/transcribe`, {
+      const startRes = await fetch(`${apiBase}/transcribe-async`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: parsed.normalizedUrl, song_type: songType }),
       });
-      if (!res.ok) {
-        const contentType = res.headers.get('content-type') ?? '';
-        if (res.status === 405) {
+      if (!startRes.ok) {
+        const contentType = startRes.headers.get('content-type') ?? '';
+        if (startRes.status === 405) {
           throw new Error('This server URL rejected the request (HTTP 405). Make sure it is a live IvoryPrep API endpoint, not a webpage link.');
         }
         if (contentType.includes('application/json')) {
-          const errJson = (await res.json()) as { detail?: string; error?: string };
-          throw new Error(errJson.detail || errJson.error || `Server error (HTTP ${res.status}).`);
+          const errJson = (await startRes.json()) as { detail?: string; error?: string };
+          throw new Error(errJson.detail || errJson.error || `Server error (HTTP ${startRes.status}).`);
         }
-        throw new Error(`Server returned HTTP ${res.status}. Double-check that your transcription server is running.`);
+        throw new Error(`Server returned HTTP ${startRes.status}. Double-check that your transcription server is running.`);
       }
-      const payload = (await res.json()) as {
-        song: SongData;
-        bandAudioBase64?: string;
-        pianoAudioBase64?: string;
-      };
-      const newSong: SongData = {
-        ...payload.song,
-        id: payload.song.id || `yt-${Date.now()}`,
-        source: 'gig-pack',
-      };
-
-      // Attach returned original song audio for synced pitch-shifted playback
-      if (payload.bandAudioBase64) {
-        const ctx = audioEngine.ensureContext();
-        const bin = Uint8Array.from(atob(payload.bandAudioBase64), (c) => c.charCodeAt(0));
-        const audioBuf = await ctx.decodeAudioData(bin.buffer.slice(0));
-        songAudioBuffersRef.current.set(newSong.id, {
-          buffer: audioBuf,
-          name: `${newSong.title}.mp3`,
-        });
+      const { jobId } = (await startRes.json()) as { jobId: string };
+      if (!jobId) {
+        throw new Error('Server did not return a job ID.');
       }
 
-      setSongs((prev) => [newSong, ...prev]);
-      setActiveSongId(newSong.id);
-      setPlaybackMode('song-plus-piano');
-      setShowSetlist(false);
+      const modeLabel =
+        songType === 'auto'
+          ? 'Fetching YouTube & auto-transcribing'
+          : songType === 'full_band'
+            ? 'Fetching YouTube & blending stems'
+            : songType === 'full_mix'
+              ? 'Fetching YouTube & transcribing full mix'
+              : 'Fetching YouTube & transcribing solo piano';
+
+      await pollTranscriptionJob(apiBase, jobId, modeLabel, parsed.refId, 'YouTube');
       setYtInput('');
-      showToast(`Transcribed ${newSong.notes.length} notes from YouTube!`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not reach the transcription server.';
       setYtError(msg.includes('<html') ? 'Invalid server response (received a webpage instead of JSON API).' : msg);

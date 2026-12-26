@@ -103,32 +103,233 @@ def _to_mp3(src: Path, dst: Path, bitrate: str = "128k") -> Path:
 
 
 def _split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
-    notes_raw.sort(key=lambda x: (x["startBeat"], x["pitch"]))
-    rolling_center = 60.0
-    out: list[dict] = []
-    for i, rn in enumerate(notes_raw):
-        p = rn["pitch"]
-        if p <= 52:
-            hand = "L"
-        elif p >= 67:
-            hand = "R"
+    """Assign L/R hands via global Viterbi / DP ergonomic partitioning.
+
+    Groups near-simultaneous onsets (<= 45ms) into chord slices and finds the
+    globally lowest-cost sequence of contiguous L/R split points considering:
+    - Anatomical hand span (octave comfortable, 9th-10th penalized, >10th extreme)
+    - Chord cohesion (avoid slicing a tight playable triad across hands)
+    - Max 5 fingers per hand
+    - Hand continuity / movement speed (weighted inversely by time gap dt)
+    - Held-note region protection (don't steal keys from an actively held hand)
+    - Soft register preference (allows melody/bass to cross middle C naturally)
+    """
+    if not notes_raw:
+        return []
+
+    def _note_t(rn: dict) -> float:
+        return float(rn["startSec"]) if "startSec" in rn else float(rn["startBeat"]) * 0.5
+
+    def _note_end_t(rn: dict) -> float:
+        if "startSec" in rn:
+            return float(rn["startSec"]) + float(rn.get("durationSec", 0.1))
+        return (float(rn["startBeat"]) + float(rn.get("durationBeats", 0.25))) * 0.5
+
+    ordered = sorted(notes_raw, key=lambda x: (_note_t(x), x["pitch"]))
+
+    # Group notes starting within 45ms into simultaneous onset clusters
+    clusters: list[list[dict]] = []
+    for rn in ordered:
+        t = _note_t(rn)
+        if clusters and (t - _note_t(clusters[-1][0])) <= 0.045:
+            clusters[-1].append(rn)
         else:
-            hand = "L" if p < rolling_center else "R"
-        rolling_center = rolling_center * 0.96 + max(54, min(66, p)) * 0.04
-        dur_b = round(max(0.03, float(rn["durationBeats"])), 4)
-        sus_b = round(max(dur_b, float(rn.get("sustainBeats", dur_b))), 4)
-        evt: dict = {
-            "id": f"n-{i}",
-            "pitch": int(p),
-            "startBeat": round(float(rn["startBeat"]), 4),
-            "durationBeats": dur_b,
-            "sustainBeats": sus_b,
-            "velocity": int(rn["velocity"]),
-            "hand": hand,
-        }
-        if rn.get("isGrace"):
-            evt["isGrace"] = True
-        out.append(evt)
+            clusters.append([rn])
+    for cl in clusters:
+        cl.sort(key=lambda x: x["pitch"])
+
+    def _span_cost(group: list[dict]) -> float:
+        k = len(group)
+        if k <= 1:
+            return 0.0
+        span = int(group[-1]["pitch"]) - int(group[0]["pitch"])
+        cost = 0.0
+        if k == 5:
+            cost += 2.5
+        elif k > 5:
+            cost += 80.0 * (k - 4)
+        if span <= 12:
+            return cost
+        if span <= 14:
+            return cost + 1.8 * (span - 12)
+        if span <= 16:
+            return cost + 3.6 + 4.5 * (span - 14)
+        return cost + 12.6 + 50.0 * (span - 16)
+
+    def _emission_cost(lh: list[dict], rh: list[dict], full_span: int, full_len: int) -> float:
+        cost = _span_cost(lh) + _span_cost(rh)
+
+        if lh:
+            lh_mid = sum(n["pitch"] for n in lh) / len(lh)
+            lh_max = lh[-1]["pitch"]
+            # Gentle register prior centered around C3-G3 (50-55), steeper above E4 (64)
+            if lh_mid > 60:
+                cost += (lh_mid - 60) * 0.9
+            if lh_max > 64:
+                cost += (lh_max - 64) * 1.4
+            if lh_mid < 42:
+                cost -= 0.4
+        if rh:
+            rh_mid = sum(n["pitch"] for n in rh) / len(rh)
+            rh_min = rh[0]["pitch"]
+            # Gentle register prior centered around C4-G5 (60-79), steeper below D3 (50)
+            if rh_mid < 58:
+                cost += (58 - rh_mid) * 0.9
+            if rh_min < 52:
+                cost += (52 - rh_min) * 1.4
+            if rh_mid > 70:
+                cost -= 0.4
+
+        # Prefer keeping a tight, comfortable single-hand chord together
+        if full_len >= 2 and full_len <= 4 and full_span <= 11:
+            if lh and rh:
+                cost += 2.2
+            else:
+                cost -= 0.8
+
+        # Mild cue: louder upper melody usually belongs to the right hand
+        if lh and rh:
+            lh_vel = sum(n.get("velocity", 70) for n in lh) / len(lh)
+            rh_vel = sum(n.get("velocity", 70) for n in rh) / len(rh)
+            if rh_vel > lh_vel + 8:
+                cost -= 0.6
+        return cost
+
+    # DP state: (lh_center, rh_center, lh_max_held, rh_min_held, split_idx)
+    HOME_L = 50.0
+    HOME_R = 67.0
+    n_cl = len(clusters)
+    dp_costs: list[list[float]] = []
+    dp_back: list[list[int]] = []
+    dp_state: list[list[tuple[float, float, float, float]]] = []
+
+    for ci, cl in enumerate(clusters):
+        k = len(cl)
+        t_cur = _note_t(cl[0])
+        full_span = int(cl[-1]["pitch"]) - int(cl[0]["pitch"])
+        cur_costs: list[float] = []
+        cur_back: list[int] = []
+        cur_states: list[tuple[float, float, float, float]] = []
+
+        dt = (t_cur - _note_t(clusters[ci - 1][0])) if ci > 0 else 1.0
+        # Fast passages strongly resist sudden hand leaps; rests allow repositioning
+        speed_w = min(2.2, 0.35 + 0.16 / max(0.06, dt))
+
+        for split in range(k + 1):
+            lh = cl[:split]
+            rh = cl[split:]
+            em = _emission_cost(lh, rh, full_span, k)
+
+            if ci == 0:
+                cur_costs.append(em)
+                cur_back.append(-1)
+                lc = (sum(n["pitch"] for n in lh) / len(lh)) if lh else HOME_L
+                rc = (sum(n["pitch"] for n in rh) / len(rh)) if rh else HOME_R
+                lmax = max((n["pitch"] for n in lh), default=-1.0)
+                rmin = min((n["pitch"] for n in rh), default=200.0)
+                cur_states.append((lc, rc, lmax, rmin))
+                continue
+
+            prev_cl = clusters[ci - 1]
+            # Check highest pitch still held by LH and lowest pitch still held by RH
+            prev_costs = dp_costs[ci - 1]
+            prev_states = dp_state[ci - 1]
+            best_c = float("inf")
+            best_p = 0
+
+            for pi, (plc, prc, plmax, prmin) in enumerate(prev_states):
+                tc = 0.0
+                # Jump costs (weighted by tempo/time gap)
+                if lh:
+                    lc_now = sum(n["pitch"] for n in lh) / len(lh)
+                    tc += speed_w * 0.22 * abs(lc_now - plc)
+                    # Penalize LH suddenly jumping over a sustained RH chord
+                    if dt < 0.35 and prmin < 128 and lh[-1]["pitch"] > prmin + 2:
+                        tc += 2.5
+                if rh:
+                    rc_now = sum(n["pitch"] for n in rh) / len(rh)
+                    tc += speed_w * 0.22 * abs(rc_now - prc)
+                    # Penalize RH diving under a sustained LH bass note
+                    if dt < 0.35 and plmax >= 0 and rh[0]["pitch"] < plmax - 2:
+                        tc += 2.5
+
+                # Guard against handing off a single melody/bass line across hands on fast steps
+                if dt < 0.22 and len(cl) == 1 and len(prev_cl) == 1:
+                    prev_used_l = pi > 0
+                    cur_used_l = split > 0
+                    if prev_used_l != cur_used_l:
+                        p_dist = abs(cl[0]["pitch"] - prev_cl[0]["pitch"])
+                        if p_dist <= 5:
+                            tc += 4.5
+
+                total = prev_costs[pi] + tc + em
+                if total < best_c:
+                    best_c = total
+                    best_p = pi
+
+            # Compute updated hand positions (gently relax resting hand toward home)
+            prev_lc, prev_rc, prev_lmax, prev_rmin = prev_states[best_p]
+            relax = min(0.35, max(0.0, (dt - 0.5) * 0.2))
+            if lh:
+                lc_out = sum(n["pitch"] for n in lh) / len(lh)
+                lmax_out = max(n["pitch"] for n in lh)
+            else:
+                lc_out = prev_lc + (HOME_L - prev_lc) * relax
+                lmax_out = prev_lmax if any(_note_end_t(x) > t_cur + 0.04 for x in prev_cl[:best_p]) else -1.0
+            if rh:
+                rc_out = sum(n["pitch"] for n in rh) / len(rh)
+                rmin_out = min(n["pitch"] for n in rh)
+            else:
+                rc_out = prev_rc + (HOME_R - prev_rc) * relax
+                rmin_out = prev_rmin if any(_note_end_t(x) > t_cur + 0.04 for x in prev_cl[best_p:]) else 200.0
+
+            cur_costs.append(best_c)
+            cur_back.append(best_p)
+            cur_states.append((lc_out, rc_out, lmax_out, rmin_out))
+
+        dp_costs.append(cur_costs)
+        dp_back.append(cur_back)
+        dp_state.append(cur_states)
+
+    # Backtrack globally optimal split sequence
+    chosen_splits = [0] * n_cl
+    last_idx = min(range(len(dp_costs[-1])), key=lambda i: dp_costs[-1][i])
+    chosen_splits[-1] = last_idx
+    for ci in range(n_cl - 1, 0, -1):
+        last_idx = dp_back[ci][last_idx]
+        chosen_splits[ci - 1] = last_idx
+
+    # Flatten back with clean IDs and preserved exact timing fields
+    out: list[dict] = []
+    note_idx = 0
+    for ci, cl in enumerate(clusters):
+        split = chosen_splits[ci]
+        for ni, rn in enumerate(cl):
+            hand = "L" if ni < split else "R"
+            dur_b = round(max(0.03, float(rn["durationBeats"])), 4)
+            sus_b = round(max(dur_b, float(rn.get("sustainBeats", dur_b))), 4)
+            evt: dict = {
+                "id": f"n-{note_idx}",
+                "pitch": int(rn["pitch"]),
+                "startBeat": round(float(rn["startBeat"]), 4),
+                "durationBeats": dur_b,
+                "sustainBeats": sus_b,
+                "velocity": int(rn["velocity"]),
+                "hand": hand,
+            }
+            if "startSec" in rn:
+                evt["startSec"] = round(float(rn["startSec"]), 4)
+            if "durationSec" in rn:
+                evt["durationSec"] = round(max(0.018, float(rn["durationSec"])), 4)
+            if "sustainSec" in rn:
+                evt["sustainSec"] = round(max(0.018, float(rn["sustainSec"])), 4)
+            if rn.get("isGrace"):
+                evt["isGrace"] = True
+            out.append(evt)
+            note_idx += 1
+    out.sort(key=lambda x: (x.get("startSec", x["startBeat"]), x["pitch"]))
+    for i, evt in enumerate(out):
+        evt["id"] = f"n-{i}"
     return out
 
 
@@ -829,40 +1030,98 @@ def _build_harmonic_mix(stem_dir: Path, out_wav: Path) -> Path | None:
     return out_wav
 
 
-def _build_beat_mapper(y, sr: int) -> tuple[int, Callable[[float], float]]:
+def _build_beat_mapper(
+    y, sr: int, audio_dur: float | None = None
+) -> tuple[int, Callable[[float], float], list[float]]:
     """Track real beat timestamps so chords/barlines follow rubato & tempo drift.
 
-    Returns (median_bpm, sec_to_beat_fn).
+    Returns (median_bpm, sec_to_beat_fn, beat_times_sec).
+    Always anchors beat 0 at t=0.0 with strictly increasing timestamps so intro
+    notes are never clamped/piled onto beat 0 and the frontend can map
+    beat <-> seconds with 0ms drift against ``original.mp3``.
     """
     import librosa
     import numpy as np
 
+    dur = float(audio_dur if audio_dur is not None else (len(y) / float(sr) if sr else 0.0))
+
+    def _linear_fallback(bpm_val: int) -> tuple[int, Callable[[float], float], list[float]]:
+        dt = 60.0 / max(40, min(220, bpm_val))
+        n_beats = max(2, int(math.ceil(max(dur, dt) / dt)) + 1)
+        bt_list = [round(i * dt, 4) for i in range(n_beats)]
+        return bpm_val, (lambda t: max(0.0, t / dt)), bt_list
+
     try:
         tempo_est, beat_times = librosa.beat.beat_track(y=y, sr=sr, units="time")
         tempo_val = float(tempo_est[0] if hasattr(tempo_est, "__len__") else tempo_est) or 100.0
-        bt = np.asarray(beat_times, dtype=float)
-        bt = bt[np.isfinite(bt)]
-        if bt.size >= 4:
-            diffs = np.diff(bt)
-            diffs = diffs[(diffs > 0.2) & (diffs < 2.0)]
+        raw_bt = np.asarray(beat_times, dtype=float)
+        raw_bt = raw_bt[np.isfinite(raw_bt) & (raw_bt >= 0.0)]
+        raw_bt = np.sort(raw_bt)
+        if raw_bt.size >= 4:
+            diffs = np.diff(raw_bt)
+            diffs = diffs[(diffs > 0.22) & (diffs < 1.8)]
             if diffs.size >= 2:
                 med_dt = float(np.median(diffs))
                 bpm = max(40, min(220, round(60.0 / med_dt)))
-                beat_idx = np.arange(bt.size, dtype=float)
 
-                def sec_to_beat(t: float) -> float:
-                    if t < bt[0]:
-                        return max(0.0, (t - float(bt[0])) / med_dt)
-                    if t > bt[-1]:
-                        return float(beat_idx[-1]) + (t - float(bt[-1])) / med_dt
-                    return float(np.interp(t, bt, beat_idx))
+                # Rebuild a clean, strictly monotonic beat grid:
+                # 1) Back-fill beats smoothly before raw_bt[0] down to 0.0 (never clamp notes to beat 0!)
+                filled: list[float] = []
+                t_first = float(raw_bt[0])
+                if t_first > 0.04:
+                    prefix: list[float] = []
+                    cur = t_first - med_dt
+                    while cur > 0.04:
+                        prefix.append(cur)
+                        cur -= med_dt
+                    prefix.reverse()
+                    # Anchor beat 0 cleanly at 0.0s
+                    filled.append(0.0)
+                    for pt in prefix:
+                        if pt - filled[-1] >= max(0.12, med_dt * 0.35):
+                            filled.append(pt)
+                else:
+                    filled.append(0.0)
 
-                return bpm, sec_to_beat
+                # 2) Keep real detected beats, interpolating across dropped beats (>1.75× med_dt)
+                #    and skipping glitch double-hits (<0.45× med_dt)
+                for raw_t in raw_bt:
+                    t = float(raw_t)
+                    prev = filled[-1]
+                    gap = t - prev
+                    if gap < max(0.12, med_dt * 0.45):
+                        continue
+                    if gap > med_dt * 1.75:
+                        n_sub = max(2, round(gap / med_dt))
+                        step = gap / n_sub
+                        for s_idx in range(1, n_sub):
+                            filled.append(prev + s_idx * step)
+                    filled.append(t)
+
+                # 3) Extend cleanly past the end of the audio
+                target_end = max(dur, filled[-1] + med_dt)
+                while filled[-1] < target_end - 0.02:
+                    filled.append(filled[-1] + med_dt)
+
+                # Guarantee strictly monotonic float list
+                bt_arr = np.asarray(filled, dtype=float)
+                if bt_arr.size >= 2 and np.all(np.diff(bt_arr) > 0):
+                    beat_idx = np.arange(bt_arr.size, dtype=float)
+                    tail_dt = float(bt_arr[-1] - bt_arr[-2])
+
+                    def sec_to_beat(t: float) -> float:
+                        if t <= 0.0:
+                            return 0.0
+                        if t >= float(bt_arr[-1]):
+                            return float(beat_idx[-1]) + (t - float(bt_arr[-1])) / tail_dt
+                        return float(np.interp(t, bt_arr, beat_idx))
+
+                    return bpm, sec_to_beat, [round(float(x), 4) for x in bt_arr]
         bpm = max(40, min(220, round(tempo_val)))
     except Exception:
         bpm = 100
 
-    return bpm, (lambda t: max(0.0, t * bpm / 60.0))
+    return _linear_fallback(bpm)
 
 
 def _separate_full_band(
@@ -965,7 +1224,7 @@ def _run_transcription_pipeline(
         already_pedal_extended = True
     subprocess.run(tx_cmd, check=True)
 
-    bpm, sec_to_beat = _build_beat_mapper(y, sr)
+    bpm, sec_to_beat, beat_times = _build_beat_mapper(y, sr, audio_dur)
 
     pm = pretty_midi.PrettyMIDI(str(mid_path))
     raw_notes_sec: list[dict] = []
@@ -1010,9 +1269,12 @@ def _run_transcription_pipeline(
 
     raw_notes: list[dict] = []
     for rn in raw_notes_sec:
-        s_beat = sec_to_beat(rn["start"])
-        e_beat = sec_to_beat(rn["end"])
-        sus_end_beat = sec_to_beat(rn.get("sustain_end", rn["end"]))
+        s_sec = max(0.0, float(rn["start"]))
+        e_sec = max(s_sec + 0.018, float(rn["end"]))
+        sus_end_sec = max(e_sec, float(rn.get("sustain_end", e_sec)))
+        s_beat = sec_to_beat(s_sec)
+        e_beat = sec_to_beat(e_sec)
+        sus_end_beat = sec_to_beat(sus_end_sec)
         d_beat = max(0.03, e_beat - s_beat)
         sus_beat = max(d_beat, sus_end_beat - s_beat)
         raw_notes.append(
@@ -1021,6 +1283,9 @@ def _run_transcription_pipeline(
                 "startBeat": s_beat,
                 "durationBeats": d_beat,
                 "sustainBeats": sus_beat,
+                "startSec": s_sec,
+                "durationSec": e_sec - s_sec,
+                "sustainSec": sus_end_sec - s_sec,
                 "velocity": rn["velocity"],
                 "isGrace": bool(rn.get("isGrace")),
             }
@@ -1054,6 +1319,7 @@ def _run_transcription_pipeline(
         "keyPc": int(key_pc),
         "keyMinor": bool(key_minor),
         "totalBeats": total_beats,
+        "beatTimes": beat_times,
         "notes": notes,
         "chords": chords,
         "pedalEvents": pedal_events,
@@ -1072,6 +1338,76 @@ def _run_transcription_pipeline(
     if piano_mp3 and piano_mp3.exists():
         result["pianoAudioBase64"] = base64.b64encode(piano_mp3.read_bytes()).decode("ascii")
     return result
+
+
+def _download_youtube_audio(url: str, work_dir: Path) -> tuple[Path, str]:
+    """Download audio from YouTube into a fixed filename using yt-dlp.
+
+    Raises RuntimeError with a clear user-facing message on bot checks or
+    unavailable/private videos.
+    """
+    title = "YouTube Song"
+    meta = subprocess.run(
+        ["yt-dlp", "--no-playlist", "--no-warnings", "--print", "title", url],
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    if meta.returncode == 0:
+        first_line = (meta.stdout or "").strip().splitlines()
+        if first_line and first_line[0].strip():
+            title = first_line[0].strip()[:80]
+    else:
+        meta_err = (meta.stderr or meta.stdout or "").lower()
+        if "sign in to confirm" in meta_err or "not a bot" in meta_err:
+            raise RuntimeError(
+                "YouTube blocked direct download from the cloud server (bot verification). "
+                "Download the MP3/M4A on your device and upload it directly in IvoryPrep instead."
+            )
+
+    out_tpl = str(work_dir / "yt_audio.%(ext)s")
+    dl = subprocess.run(
+        [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "-f",
+            "bestaudio/best",
+            "-x",
+            "--audio-format",
+            "wav",
+            "--audio-quality",
+            "0",
+            "-o",
+            out_tpl,
+            url,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    if dl.returncode != 0:
+        err_raw = (dl.stderr or dl.stdout or "").strip()
+        err_low = err_raw.lower()
+        if "sign in to confirm" in err_low or "not a bot" in err_low:
+            raise RuntimeError(
+                "YouTube blocked direct download from the cloud server (bot verification). "
+                "Download the MP3/M4A on your device and upload it directly in IvoryPrep instead."
+            )
+        if "private video" in err_low or "video unavailable" in err_low:
+            raise RuntimeError("This YouTube video is private or unavailable.")
+        if "age" in err_low and "confirm" in err_low:
+            raise RuntimeError("This YouTube video is age-restricted and cannot be fetched by the cloud server.")
+        tail = err_raw.splitlines()[-1][:180] if err_raw else f"exit {dl.returncode}"
+        raise RuntimeError(f"YouTube download failed: {tail}")
+
+    audio_file = work_dir / "yt_audio.wav"
+    if not audio_file.exists():
+        matches = sorted(work_dir.glob("yt_audio.*"))
+        if not matches:
+            raise RuntimeError("Could not extract audio from that YouTube URL.")
+        audio_file = matches[0]
+    return audio_file, title
 
 
 @app.function(
@@ -1097,6 +1433,26 @@ def transcribe_audio_worker(
         raw_path.write_bytes(audio_bytes)
         title = Path(filename or "Uploaded Song").stem
         return _run_transcription_pipeline(raw_path, title, work_dir, song_type)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@app.function(
+    image=image,
+    secrets=[modal.Secret.from_name("ivoryprep-gemini")],
+    cpu=4.0,
+    memory=8192,
+    timeout=900,
+    scaledown_window=60,
+)
+def transcribe_youtube_worker(
+    url: str,
+    song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = "auto",
+) -> dict:
+    work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_yt_"))
+    try:
+        audio_file, title = _download_youtube_audio(url, work_dir)
+        return _run_transcription_pipeline(audio_file, title, work_dir, song_type)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -1135,8 +1491,11 @@ def fastapi_app():
             "ok": True,
             "engine": "transkun-v2-aug" if v2_aug_ready else "transkun-v2",
             "v2AugLoaded": v2_aug_ready,
-            "version": 9,
+            "version": 10,
             "asyncJobs": True,
+            "asyncYouTube": True,
+            "exactBeatMap": True,
+            "ergonomicHandSplit": True,
             "beatGrid": True,
             "viterbiChords": True,
             "geminiPolish": bool(os.getenv("GEMINI_API_KEY", "").strip()),
@@ -1154,6 +1513,14 @@ def fastapi_app():
         call = transcribe_audio_worker.spawn(
             data, file.filename or "upload.mp3", song_type
         )
+        return {"jobId": call.object_id, "status": "queued"}
+
+    @web_app.post("/transcribe-async")
+    def transcribe_youtube_async(req: TranscribeRequest):
+        url = req.url.strip()
+        if not url:
+            raise HTTPException(status_code=400, detail="Missing YouTube URL.")
+        call = transcribe_youtube_worker.spawn(url, req.song_type)
         return {"jobId": call.object_id, "status": "queued"}
 
     @web_app.get("/jobs/{job_id}")
@@ -1179,47 +1546,14 @@ def fastapi_app():
             raise HTTPException(status_code=400, detail="Missing YouTube URL.")
         work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_yt_"))
         try:
-            out_tpl = str(work_dir / "%(title).60s.%(ext)s")
-            dl = subprocess.run(
-                [
-                    "yt-dlp",
-                    "-x",
-                    "--audio-format",
-                    "wav",
-                    "--audio-quality",
-                    "0",
-                    "--no-playlist",
-                    "-o",
-                    out_tpl,
-                    url,
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if dl.returncode != 0:
-                err_txt = (dl.stderr or dl.stdout or "").lower()
-                if "sign in to confirm" in err_txt or "not a bot" in err_txt:
-                    raise HTTPException(
-                        status_code=503,
-                        detail=(
-                            "YouTube blocked direct download from the cloud server (bot verification). "
-                            "Upload the MP3/WAV/M4A file directly in IvoryPrep instead."
-                        ),
-                    )
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"YouTube download failed (exit {dl.returncode}).",
-                )
-            wavs = sorted(work_dir.glob("*.wav"))
-            if not wavs:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Could not extract audio from that YouTube URL.",
-                )
-            audio_file = wavs[0]
+            audio_file, title = _download_youtube_audio(url, work_dir)
             return _run_transcription_pipeline(
-                audio_file, audio_file.stem, work_dir, req.song_type
+                audio_file, title, work_dir, req.song_type
             )
+        except RuntimeError as exc:
+            msg = str(exc)
+            status_code = 503 if "bot verification" in msg.lower() else 500
+            raise HTTPException(status_code=status_code, detail=msg) from exc
         except HTTPException:
             raise
         except subprocess.CalledProcessError as exc:

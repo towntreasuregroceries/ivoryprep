@@ -18,6 +18,12 @@ export interface NoteEvent {
   velocity: number;
   /** Assigned hand for visual color-coding & LH/RH muting */
   hand: Hand;
+  /** Optional exact start time in audio seconds for zero-drift MP3 sync */
+  startSec?: number;
+  /** Optional exact key-press duration in audio seconds */
+  durationSec?: number;
+  /** Optional exact pedal-extended sustain duration in audio seconds */
+  sustainSec?: number;
   /** True when detected as a short ornamental grace note (acciaccatura) */
   isGrace?: boolean;
 }
@@ -65,6 +71,8 @@ export interface SongData {
   keyMinor?: boolean;
   /** Total length in beats */
   totalBeats: number;
+  /** Optional monotonically increasing beat timestamps (seconds) aligned to real audio */
+  beatTimes?: number[];
   notes: NoteEvent[];
   chords: ChordEvent[];
   /** Optional CC64 sustain pedal intervals from MIDI transcription */
