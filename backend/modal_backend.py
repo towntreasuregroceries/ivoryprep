@@ -354,8 +354,32 @@ def _run_transcription_pipeline(
 @app.function(
     image=image,
     # NOTE: Modal requires a payment method on file for T4 GPU functions.
-    # Running on CPU works on the card-less $1 free tier; swap back to
-    # gpu="T4" once a payment method is added in Modal Billing settings.
+    # Running on 4 vCPU works on the card-less $1 free tier and cuts htdemucs_6s
+    # + Transkun time roughly in half; swap to gpu="T4" once a card is added.
+    cpu=4.0,
+    memory=8192,
+    timeout=900,
+    scaledown_window=60,
+)
+def transcribe_audio_worker(
+    audio_bytes: bytes,
+    filename: str,
+    song_type: Literal["solo_piano", "full_band"] = "full_band",
+) -> dict:
+    work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_job_"))
+    try:
+        suffix = Path(filename or "upload.mp3").suffix or ".mp3"
+        raw_path = work_dir / f"input{suffix}"
+        raw_path.write_bytes(audio_bytes)
+        title = Path(filename or "Uploaded Song").stem
+        return _run_transcription_pipeline(raw_path, title, work_dir, song_type)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@app.function(
+    image=image,
+    # NOTE: Lightweight web endpoint; heavy ML runs in transcribe_audio_worker
     cpu=2.0,
     memory=4096,
     timeout=900,
@@ -381,7 +405,36 @@ def fastapi_app():
 
     @web_app.get("/health")
     def health():
-        return {"ok": True, "engine": "transkun-v2", "version": 2}
+        return {"ok": True, "engine": "transkun-v2", "version": 3, "asyncJobs": True}
+
+    @web_app.post("/transcribe-file-async")
+    async def transcribe_file_async(
+        file: UploadFile = File(...),
+        song_type: Literal["solo_piano", "full_band"] = Form("full_band"),
+    ):
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+        call = transcribe_audio_worker.spawn(
+            data, file.filename or "upload.mp3", song_type
+        )
+        return {"jobId": call.object_id, "status": "queued"}
+
+    @web_app.get("/jobs/{job_id}")
+    def get_job_status(job_id: str):
+        if not job_id.startswith("fc-"):
+            raise HTTPException(status_code=400, detail="Invalid job ID.")
+        try:
+            fc = modal.FunctionCall.from_id(job_id)
+            result = fc.get(timeout=0)
+            return {"status": "done", "result": result}
+        except TimeoutError:
+            return {"status": "running"}
+        except Exception as exc:
+            err_msg = str(exc)
+            if "not finished" in err_msg.lower() or "timeout" in err_msg.lower():
+                return {"status": "running"}
+            return {"status": "error", "detail": err_msg}
 
     @web_app.post("/transcribe")
     def transcribe_youtube(req: TranscribeRequest):

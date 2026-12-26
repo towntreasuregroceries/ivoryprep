@@ -543,33 +543,85 @@ export function App() {
 
     setYtError(null);
     setYtLoading(true);
-    setTxStatus(
-      songType === 'full_band'
-        ? `Isolating piano stem (htdemucs_6s) & transcribing "${file.name}"… (CPU may take 3–6 min)`
-        : `Transcribing solo piano "${file.name}" with Transkun V2… (CPU may take 1–3 min)`
-    );
+    setTxStatus(`Uploading "${file.name}" to Modal…`);
     try {
       const form = new FormData();
       form.append('file', file);
       form.append('song_type', songType);
-      const res = await fetch(`${apiBase}/transcribe-file`, {
+      const startRes = await fetch(`${apiBase}/transcribe-file-async`, {
         method: 'POST',
         body: form,
       });
-      if (!res.ok) {
-        const contentType = res.headers.get('content-type') ?? '';
+      if (!startRes.ok) {
+        const contentType = startRes.headers.get('content-type') ?? '';
         if (contentType.includes('application/json')) {
-          const errJson = (await res.json()) as { detail?: string; error?: string };
-          throw new Error(errJson.detail || errJson.error || `Server error (HTTP ${res.status}).`);
+          const errJson = (await startRes.json()) as { detail?: string; error?: string };
+          throw new Error(errJson.detail || errJson.error || `Server error (HTTP ${startRes.status}).`);
         }
-        throw new Error(`Transcription server returned HTTP ${res.status}.`);
+        throw new Error(`Transcription server returned HTTP ${startRes.status}.`);
       }
-      const payload = (await res.json()) as {
-        song: SongData;
-        bandAudioBase64?: string;
-        pianoAudioBase64?: string;
-      };
-      await applyTranscriptionPayload(payload, file.name);
+      const { jobId } = (await startRes.json()) as { jobId: string };
+      if (!jobId) {
+        throw new Error('Server did not return a job ID.');
+      }
+
+      const startedAt = Date.now();
+      let consecutiveNetworkErrors = 0;
+      const modeLabel =
+        songType === 'full_band'
+          ? 'Isolating piano stem & transcribing'
+          : 'Transcribing solo piano';
+
+      while (true) {
+        const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+        const mins = Math.floor(elapsedSec / 60);
+        const secs = elapsedSec % 60;
+        const clock = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+        setTxStatus(`${modeLabel} "${file.name}"… (${clock} elapsed)`);
+
+        if (elapsedSec > 840) {
+          throw new Error('Transcription timed out after 14 minutes.');
+        }
+
+        await new Promise((r) => window.setTimeout(r, 4000));
+
+        let pollRes: Response;
+        try {
+          pollRes = await fetch(`${apiBase}/jobs/${encodeURIComponent(jobId)}`);
+          consecutiveNetworkErrors = 0;
+        } catch {
+          consecutiveNetworkErrors += 1;
+          if (consecutiveNetworkErrors >= 8) {
+            throw new Error('Lost connection to Modal server while checking job status.');
+          }
+          continue;
+        }
+
+        if (!pollRes.ok) {
+          throw new Error(`Job status check failed (HTTP ${pollRes.status}).`);
+        }
+
+        const pollData = (await pollRes.json()) as {
+          status: 'running' | 'done' | 'error';
+          detail?: string;
+          result?: {
+            song: SongData;
+            bandAudioBase64?: string;
+            pianoAudioBase64?: string;
+          };
+        };
+
+        if (pollData.status === 'running') {
+          continue;
+        }
+        if (pollData.status === 'error') {
+          throw new Error(pollData.detail || 'Transcription failed on the server.');
+        }
+        if (pollData.status === 'done' && pollData.result) {
+          await applyTranscriptionPayload(pollData.result, file.name);
+          break;
+        }
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to transcribe audio file.';
       setYtError(msg);
