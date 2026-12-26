@@ -145,11 +145,11 @@ _CHORD_TEMPLATES: list[tuple[str, tuple[int, ...], float]] = [
     ("m7", (0, 3, 7, 10), 0.05),
     ("m7b5", (0, 3, 6, 10), 0.11),
     ("dim", (0, 3, 6), 0.10),
-    ("sus4", (0, 5, 7), 0.08),
-    ("sus2", (0, 2, 7), 0.09),
-    ("6", (0, 4, 7, 9), 0.10),
-    ("m6", (0, 3, 7, 9), 0.11),
-    ("add9", (0, 2, 4, 7), 0.10),
+    ("sus4", (0, 5, 7), 0.10),
+    ("sus2", (0, 2, 7), 0.14),
+    ("6", (0, 4, 7, 9), 0.14),
+    ("m6", (0, 3, 7, 9), 0.14),
+    ("add9", (0, 2, 4, 7), 0.16),
 ]
 
 _MAJOR_SCALE_INTERVALS = {0, 2, 4, 5, 7, 9, 11}
@@ -327,19 +327,87 @@ def _infer_bar_chords(
     return chords
 
 
-def _normalize_for_transkun(src: Path, dst: Path, gentle_level: bool = True) -> Path:
-    """Convert any audio to clean 44.1kHz stereo WAV with transient-safe leveling.
+def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
+    """Merge micro-retriggered fragments of the same sustained pitch.
 
-    A 15ms compressor attack keeps piano hammer transients sharp while gently
-    lifting quiet inner voicings inside dense cluster chords so Transkun V2
-    captures them instead of dropping them.
+    When reverb tails or synth shimmer wobble on a held piano note, Transkun
+    can split one sustained note into 2-4 rapid same-pitch hits. Merge back
+    when the next hit starts within 110ms of the previous note ending (or
+    overlaps it) and is not a clearly louder deliberate re-strike.
+    """
+    by_pitch: dict[int, list[dict]] = {}
+    for rn in inst_notes:
+        by_pitch.setdefault(rn["pitch"], []).append(rn)
+
+    merged: list[dict] = []
+    for pitch_notes in by_pitch.values():
+        pitch_notes.sort(key=lambda x: x["start"])
+        cur = dict(pitch_notes[0])
+        for nxt in pitch_notes[1:]:
+            gap = nxt["start"] - cur["end"]
+            nxt_dur = nxt["end"] - nxt["start"]
+            is_tail_continuation = (
+                gap <= 0.11
+                and (nxt["velocity"] <= cur["velocity"] + 6 or nxt_dur <= 0.14)
+            )
+            if is_tail_continuation:
+                cur["end"] = max(cur["end"], nxt["end"])
+                cur["velocity"] = max(cur["velocity"], nxt["velocity"])
+            else:
+                merged.append(cur)
+                cur = dict(nxt)
+        merged.append(cur)
+
+    merged.sort(key=lambda x: (x["start"], x["pitch"]))
+    return merged
+
+
+def _filter_synth_bleed_notes(inst_notes: list[dict]) -> list[dict]:
+    """Remove ultra-high bell/shimmer synth harmonic clusters mistaken for piano.
+
+    Preserves clean single high piano melody notes (e.g. high C6-C7 runs), while
+    filtering faint high ghosts and simultaneous tight semitone/whole-tone
+    overtone clusters above D6 (MIDI >= 86).
+    """
+    if not inst_notes:
+        return inst_notes
+
+    cleaned: list[dict] = []
+    for idx, rn in enumerate(inst_notes):
+        p = rn["pitch"]
+        dur = rn["end"] - rn["start"]
+        vel = rn["velocity"]
+        if p >= 88 and vel < 32:
+            continue
+        if p >= 86 and dur < 0.35:
+            # Check for tight simultaneous harmonic neighbor (1-2 semitones away)
+            has_close_neighbor = False
+            for j, other in enumerate(inst_notes):
+                if j == idx:
+                    continue
+                if abs(other["start"] - rn["start"]) > 0.08:
+                    continue
+                if 1 <= abs(other["pitch"] - p) <= 2 and other["velocity"] >= vel:
+                    has_close_neighbor = True
+                    break
+            if has_close_neighbor and vel < 55:
+                continue
+        cleaned.append(rn)
+    return cleaned
+
+
+def _normalize_for_transkun(src: Path, dst: Path, gentle_level: bool = False) -> Path:
+    """Convert any audio to clean 44.1kHz stereo PCM WAV without pumping tails.
+
+    Compressing sustained reverb/bell tails causes Transkun V2 to split held
+    notes into repeated hits and boosts non-piano shimmer. Keep dynamics natural
+    with only a peak safety limiter.
     """
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src)]
     if gentle_level:
         cmd.extend([
             "-af",
-            "acompressor=threshold=-24dB:ratio=2.0:attack=15:release=180:makeup=2.5dB,"
-            "alimiter=limit=0.92:level=disabled",
+            "alimiter=limit=0.95:level=disabled",
         ])
     cmd.extend(["-ar", "44100", "-ac", "2", "-sample_fmt", "s16", str(dst)])
     subprocess.run(cmd, check=True)
@@ -465,8 +533,8 @@ def _run_transcription_pipeline(
     else:
         raw_tx_wav = audio_path
 
-    # Always feed Transkun V2 a clean, transient-safe 44.1kHz stereo PCM WAV
-    tx_wav = _normalize_for_transkun(raw_tx_wav, work_dir / "tx_input_44k.wav", gentle_level=True)
+    # Always feed Transkun V2 a clean 44.1kHz stereo PCM WAV without compressor pumping
+    tx_wav = _normalize_for_transkun(raw_tx_wav, work_dir / "tx_input_44k.wav", gentle_level=False)
 
     mid_path = work_dir / f"{slug}.mid"
     subprocess.run(
@@ -486,8 +554,8 @@ def _run_transcription_pipeline(
 
     # Keep quiet inner voicings, grace notes, and cluster chord tones intact.
     # Only drop truly inaudible ghost blips in full-band/full-mix modes.
-    min_vel = 1 if song_type == "solo_piano" else 8
-    min_dur = 0.02 if song_type == "solo_piano" else 0.03
+    min_vel = 1 if song_type == "solo_piano" else 10
+    min_dur = 0.02 if song_type == "solo_piano" else 0.035
 
     for inst in pm.instruments:
         if inst.is_drum:
@@ -508,6 +576,11 @@ def _run_transcription_pipeline(
                     "velocity": vel,
                 }
             )
+        # Merge sustained notes split into rapid same-pitch hits by reverb/shimmer
+        inst_notes = _merge_retriggered_notes(inst_notes)
+        # Remove ultra-high bell/shimmer synth harmonic clusters mistaken for piano
+        if song_type != "solo_piano":
+            inst_notes = _filter_synth_bleed_notes(inst_notes)
         _apply_sustain_pedal(inst_notes, inst_pedals)
         raw_notes_sec.extend(inst_notes)
 
@@ -625,7 +698,7 @@ def fastapi_app():
         return {
             "ok": True,
             "engine": "transkun-v2",
-            "version": 5,
+            "version": 6,
             "asyncJobs": True,
             "modes": ["full_band", "full_mix", "solo_piano"],
         }
