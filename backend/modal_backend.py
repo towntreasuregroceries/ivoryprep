@@ -804,10 +804,9 @@ def _polish_chords_with_gemini(
 def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
     """Merge micro-retriggered fragments of the same sustained pitch.
 
-    When reverb tails or synth shimmer wobble on a held piano note, Transkun
-    can split one sustained note into 2-4 rapid same-pitch hits. Merge back
-    only when the fragment starts closely after (or overlaps) the previous hit
-    AND is not a deliberate louder/fresh re-strike.
+    Only merges genuine decaying reverb/shimmer fragments that follow within
+    45ms AND are strictly softer than the struck note so fast repeated 16th-note
+    hits and chords are never swallowed.
     """
     by_pitch: dict[int, list[dict]] = {}
     for rn in inst_notes:
@@ -821,9 +820,9 @@ def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
             gap = nxt["start"] - cur["end"]
             nxt_dur = nxt["end"] - nxt["start"]
             is_tail_continuation = (
-                gap <= 0.08
-                and nxt["velocity"] <= cur["velocity"] + 2
-                and (nxt_dur <= 0.20 or gap <= 0.0)
+                gap <= 0.045
+                and nxt["velocity"] <= cur["velocity"] - 3
+                and (nxt_dur <= 0.14 or gap <= -0.005)
             )
             if is_tail_continuation:
                 cur["end"] = max(cur["end"], nxt["end"])
@@ -838,11 +837,10 @@ def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
 
 
 def _filter_synth_bleed_notes(inst_notes: list[dict]) -> list[dict]:
-    """Remove ultra-high bell/shimmer synth harmonic clusters mistaken for piano.
+    """Remove extreme ultra-high shimmer/bell artifacts mistaken for piano.
 
-    Preserves clean single high piano melody notes (e.g. high C6-C7 runs), while
-    filtering faint high ghosts and simultaneous tight semitone/whole-tone
-    overtone clusters above D6 (MIDI >= 86).
+    Intentionally conservative so high piano melodies, sparkling arpeggios,
+    and soft upper-register chord extensions are never dropped.
     """
     if not inst_notes:
         return inst_notes
@@ -852,20 +850,20 @@ def _filter_synth_bleed_notes(inst_notes: list[dict]) -> list[dict]:
         p = rn["pitch"]
         dur = rn["end"] - rn["start"]
         vel = rn["velocity"]
-        if p >= 88 and vel < 32:
+        if p >= 92 and vel < 20 and dur < 0.10:
             continue
-        if p >= 86 and dur < 0.35:
-            # Check for tight simultaneous harmonic neighbor (1-2 semitones away)
+        if p >= 90 and dur < 0.16 and vel < 28:
+            # Drop only genuinely faint tight semitone/whole-tone overtone clusters
             has_close_neighbor = False
             for j, other in enumerate(inst_notes):
                 if j == idx:
                     continue
-                if abs(other["start"] - rn["start"]) > 0.08:
+                if abs(other["start"] - rn["start"]) > 0.06:
                     continue
-                if 1 <= abs(other["pitch"] - p) <= 2 and other["velocity"] >= vel:
+                if 1 <= abs(other["pitch"] - p) <= 2 and other["velocity"] >= vel + 10:
                     has_close_neighbor = True
                     break
-            if has_close_neighbor and vel < 55:
+            if has_close_neighbor:
                 continue
         cleaned.append(rn)
     return cleaned
@@ -910,13 +908,14 @@ def _detect_song_type(y, sr: int) -> tuple[Literal["solo_piano", "full_band"], d
     }
 
 
-def _filter_cqt_ghost_notes(inst_notes: list[dict], piano_wav: Path) -> list[dict]:
-    """Cross-check only extreme weak/short/ultra-high blips against isolated piano.wav CQT.
+def _filter_cqt_ghost_notes(inst_notes: list[dict], reference_wav: Path) -> list[dict]:
+    """Cross-check only extreme near-silent micro-blips against transcribed WAV CQT.
 
-    Intentionally conservative: htdemucs_6s frequently ducks soft piano chords into
-    other.wav, so only near-silent ultra-high or very faint short blips are dropped.
+    Checks ``reference_wav`` (the actual harmonic mix fed to Transkun, NOT just
+    ``piano.wav``) because htdemucs_6s frequently routes soft piano chords and
+    upper-register notes into ``other.wav`` or ``guitar.wav``.
     """
-    if not inst_notes or not piano_wav.exists():
+    if not inst_notes or not reference_wav.exists():
         return inst_notes
     try:
         import librosa
@@ -924,12 +923,12 @@ def _filter_cqt_ghost_notes(inst_notes: list[dict], piano_wav: Path) -> list[dic
 
         sr = 22050
         hop_length = 512
-        y_p, _ = librosa.load(str(piano_wav), sr=sr, mono=True)
-        if len(y_p) < sr // 4:
+        y_ref, _ = librosa.load(str(reference_wav), sr=sr, mono=True)
+        if len(y_ref) < sr // 4:
             return inst_notes
         cqt = np.abs(
             librosa.cqt(
-                y_p,
+                y_ref,
                 sr=sr,
                 hop_length=hop_length,
                 fmin=float(librosa.midi_to_hz(21)),  # A0
@@ -946,7 +945,8 @@ def _filter_cqt_ghost_notes(inst_notes: list[dict], piano_wav: Path) -> list[dic
             p = rn["pitch"]
             dur = rn["end"] - rn["start"]
             vel = rn["velocity"]
-            is_extreme = vel < 24 or p >= 88 or dur < 0.045
+            # Only verify ultra-weak short blips; never discard real high or sustained notes
+            is_extreme = vel < 18 and dur < 0.05
             if not is_extreme or not (21 <= p <= 108):
                 kept.append(rn)
                 continue
@@ -955,7 +955,7 @@ def _filter_cqt_ghost_notes(inst_notes: list[dict], piano_wav: Path) -> list[dic
             bin_idx = p - 21
             peak_e = float(np.max(cqt[bin_idx, f0:f1]))
             local_med = float(np.median(cqt[:, f0:f1])) + 1e-8
-            if peak_e < max(global_med * 0.25, local_med * 0.20):
+            if peak_e < max(global_med * 0.22, local_med * 0.18):
                 continue
             kept.append(rn)
         return kept
@@ -964,36 +964,133 @@ def _filter_cqt_ghost_notes(inst_notes: list[dict], piano_wav: Path) -> list[dic
 
 
 def _normalize_for_transkun(src: Path, dst: Path, gentle_level: bool = False) -> Path:
-    """Convert any audio to clean 44.1kHz stereo PCM WAV without pumping tails.
+    """Normalize audio to MAESTRO levels (44.1kHz stereo PCM WAV) for Transkun V2 Aug.
 
-    Compressing sustained reverb/bell tails causes Transkun V2 to split held
-    notes into repeated hits and boosts non-piano shimmer. Keep dynamics natural
-    with only a peak safety limiter.
+    Quiet recordings, soft intros, and Demucs-isolated stems frequently sit at
+    -28 to -34 dBFS RMS — far below Transkun's MAESTRO training distribution —
+    causing soft inner voices, left-hand bass, and entire quiet verses to vanish.
+
+    Uses linear active-RMS gain to -20 dBFS (peak ceiling -1.0 dBFS, max +18 dB).
+    When ``gentle_level=True``, adds an ultra-slow 12-second fader rider so quiet
+    verses aren't pinned down by a loud chorus while keeping sharp piano hammer
+    transients and reverb tails completely un-pumped.
     """
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src)]
-    if gentle_level:
-        cmd.extend([
-            "-af",
-            "alimiter=limit=0.98:level=disabled",
-        ])
-    cmd.extend(["-ar", "44100", "-ac", "2", "-sample_fmt", "s16", str(dst)])
+    import numpy as np
+    import soundfile as sf
+
+    tmp_wav = dst.with_suffix(".raw44k.wav")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-sample_fmt",
+        "flt",
+        str(tmp_wav),
+    ]
     subprocess.run(cmd, check=True)
+
+    try:
+        audio, sr = sf.read(str(tmp_wav), dtype="float32", always_2d=True)
+        if audio.size > 0:
+            mono = np.mean(audio, axis=1)
+            target_rms = 10.0 ** (-20.0 / 20.0)   # -20 dBFS (MAESTRO sweet spot)
+            peak_ceiling = 10.0 ** (-1.0 / 20.0)  # -1.0 dBFS safe ceiling
+            max_gain = 10.0 ** (18.0 / 20.0)      # Never amplify dead silence > +18 dB
+
+            if gentle_level and len(mono) > sr * 8:
+                # Slow 2s-block RMS curve smoothed across ~12s (zero reverb-tail pumping)
+                block = max(1, int(sr * 2.0))
+                n_blocks = int(math.ceil(len(mono) / block))
+                padded = np.pad(mono, (0, n_blocks * block - len(mono)))
+                block_rms = np.sqrt(np.mean(padded.reshape(n_blocks, block) ** 2, axis=1))
+                active_mask = block_rms > 1e-3
+                if np.any(active_mask):
+                    # Smooth active block RMS over 5 blocks (~10s)
+                    kernel = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float32)
+                    ref_rms = np.where(active_mask, block_rms, float(np.median(block_rms[active_mask])))
+                    smooth_rms = np.convolve(np.pad(ref_rms, 2, mode="edge"), kernel, mode="valid")
+                    desired_gain = np.clip(target_rms / np.maximum(smooth_rms, 1e-4), 0.35, min(max_gain, 10.0 ** (10.0 / 20.0)))
+                    # Limit local boost against neighbor block peaks so transitions never clip
+                    block_peak = np.max(np.abs(padded.reshape(n_blocks, block)), axis=1)
+                    peak_pad = np.pad(block_peak, 1, mode="edge")
+                    neighbor_peak = np.maximum(np.maximum(peak_pad[:-2], block_peak), peak_pad[2:])
+                    safe_peak_gain = np.where(neighbor_peak > 1e-4, peak_ceiling / neighbor_peak, desired_gain)
+                    # Blend conservatively: keep global dynamics natural while lifting quiet sections
+                    block_gains = np.minimum(desired_gain, safe_peak_gain)
+                    centers = np.minimum(len(mono) - 1, (np.arange(n_blocks) * block) + block // 2)
+                    gain_env = np.interp(np.arange(len(mono)), centers, block_gains).astype(np.float32)
+                    audio = audio * gain_env[:, None]
+            else:
+                active = mono[np.abs(mono) > 1e-4]
+                rms = float(np.sqrt(np.mean(active ** 2))) if active.size > 0 else float(np.sqrt(np.mean(mono ** 2)))
+                if rms > 1e-6:
+                    gain = min(max_gain, max(0.15, target_rms / rms))
+                    audio = audio * gain
+
+            peak = float(np.max(np.abs(audio)))
+            if peak > peak_ceiling and peak > 1e-6:
+                audio = audio * (peak_ceiling / peak)
+
+        sf.write(str(dst), audio, sr, subtype="PCM_16")
+    finally:
+        tmp_wav.unlink(missing_ok=True)
     return dst
 
 
-def _build_harmonic_mix(stem_dir: Path, out_wav: Path) -> Path | None:
-    """Blend htdemucs_6s harmonic stems (piano + other + bass) into one WAV.
+def _wav_rms(path: Path) -> float:
+    import numpy as np
+    import soundfile as sf
 
-    htdemucs_6s frequently ducks or misroutes keys, Rhodes, organ, and synth
-    chords into ``other.wav`` during full-band sections. Blending ``piano``
-    (boosted) with ``other`` and light ``bass`` removes drums and lead vocals
-    without ever muting full-band chord/melody sections.
+    if not path.exists():
+        return 0.0
+    try:
+        data, _ = sf.read(str(path), dtype="float32", always_2d=False)
+        if data.size == 0:
+            return 0.0
+        return float(np.sqrt(np.mean(data * data)))
+    except Exception:
+        return 0.0
+
+
+def _build_harmonic_mix(stem_dir: Path, out_wav: Path) -> Path | None:
+    """Adaptively blend htdemucs_6s harmonic stems (piano + other + bass + optional guitar).
+
+    htdemucs_6s frequently ducks or misroutes keys, Rhodes, organ, and bright
+    acoustic piano chords into ``other.wav`` (and occasionally ``guitar.wav``).
+    Measures stem RMS so when ``piano.wav`` is suspiciously quiet, ``other`` and
+    light ``guitar`` are boosted to rescue the missing chords while still
+    stripping drums and lead vocals.
     """
+    piano_p = stem_dir / "piano.wav"
+    other_p = stem_dir / "other.wav"
+    bass_p = stem_dir / "bass.wav"
+    guitar_p = stem_dir / "guitar.wav"
+
+    piano_rms = _wav_rms(piano_p)
+    other_rms = _wav_rms(other_p)
+    guitar_rms = _wav_rms(guitar_p)
+
+    # Detect when htdemucs_6s likely misrouted keys into other/guitar
+    other_ratio = other_rms / (piano_rms + 1e-6) if other_rms > 0 else 0.0
+    guitar_ratio = guitar_rms / (piano_rms + 1e-6) if guitar_rms > 0 else 0.0
+    piano_weak = piano_rms < 0.015 or other_ratio > 2.2 or guitar_ratio > 2.8
+
     weighted_stems: list[tuple[Path, float]] = []
-    for name, gain in (("piano.wav", 1.35), ("other.wav", 0.70), ("bass.wav", 0.25)):
-        p = stem_dir / name
-        if p.exists():
-            weighted_stems.append((p, gain))
+    if piano_p.exists():
+        weighted_stems.append((piano_p, 1.65))
+    if other_p.exists():
+        weighted_stems.append((other_p, 1.05 if piano_weak else 0.78))
+    if bass_p.exists():
+        weighted_stems.append((bass_p, 0.30))
+    if guitar_p.exists() and (piano_weak or guitar_ratio > 1.8):
+        weighted_stems.append((guitar_p, 0.35 if piano_weak else 0.18))
 
     if not weighted_stems:
         return None
@@ -1208,8 +1305,9 @@ def _run_transcription_pipeline(
     else:
         raw_tx_wav = audio_path
 
-    # Always feed Transkun V2 a clean 44.1kHz stereo PCM WAV without compressor pumping
-    tx_wav = _normalize_for_transkun(raw_tx_wav, work_dir / "tx_input_44k.wav", gentle_level=False)
+    # Normalize to MAESTRO levels (-20 dBFS RMS, -1 dBFS peak) with gentle 10s fader rider
+    # so quiet verses, soft inner voicings, and Demucs stems never fall below onset threshold.
+    tx_wav = _normalize_for_transkun(raw_tx_wav, work_dir / "tx_input_44k.wav", gentle_level=True)
 
     mid_path = work_dir / f"{slug}.mid"
     v2_aug = _find_transkun_v2_aug()
@@ -1230,9 +1328,9 @@ def _run_transcription_pipeline(
     raw_notes_sec: list[dict] = []
     pedal_intervals: list[tuple[float, float]] = []
 
-    # Preserve quiet inner voicings & 18–55ms grace notes while dropping tiny noise dust.
-    min_vel = 8 if resolved_type == "solo_piano" else 12
-    min_dur = 0.018 if resolved_type == "solo_piano" else 0.022
+    # Preserve quiet inner voicings & 18–55ms grace notes while dropping only dead noise dust.
+    min_vel = 1 if resolved_type == "solo_piano" else 6
+    min_dur = 0.018
 
     for inst in pm.instruments:
         if inst.is_drum:
@@ -1255,12 +1353,12 @@ def _run_transcription_pipeline(
             )
         # Merge sustained notes split into rapid same-pitch hits by reverb/shimmer
         inst_notes = _merge_retriggered_notes(inst_notes)
-        # Remove ultra-high bell/shimmer synth harmonic clusters mistaken for piano
+        # Remove only extreme ultra-high shimmer artifacts mistaken for piano
         if resolved_type != "solo_piano":
             inst_notes = _filter_synth_bleed_notes(inst_notes)
-        # Conservative CQT check: only drops near-silent extreme blips
+        # Conservative CQT check against the actual transcribed mix (tx_wav), NOT just piano.wav
         if resolved_type == "full_band" and piano_wav is not None:
-            inst_notes = _filter_cqt_ghost_notes(inst_notes, piano_wav)
+            inst_notes = _filter_cqt_ghost_notes(inst_notes, tx_wav)
         _tag_grace_notes(inst_notes)
         _apply_sustain_pedal(
             inst_notes, inst_pedals, already_pedal_extended=already_pedal_extended
@@ -1491,13 +1589,16 @@ def fastapi_app():
             "ok": True,
             "engine": "transkun-v2-aug" if v2_aug_ready else "transkun-v2",
             "v2AugLoaded": v2_aug_ready,
-            "version": 10,
+            "version": 11,
             "asyncJobs": True,
             "asyncYouTube": True,
             "exactBeatMap": True,
             "ergonomicHandSplit": True,
             "beatGrid": True,
             "viterbiChords": True,
+            "maestroNorm": True,
+            "adaptiveStemMix": True,
+            "fixedGhostFilter": True,
             "geminiPolish": bool(os.getenv("GEMINI_API_KEY", "").strip()),
             "modes": ["auto", "full_band", "full_mix", "solo_piano"],
         }

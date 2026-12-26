@@ -179,6 +179,8 @@ export function App() {
   }, [backendUrl]);
 
   const parsedYt = useMemo(() => parseYouTubeLink(ytInput), [ytInput]);
+  const isDefaultModalBackend = backendUrl.trim().replace(/\/+$/, '') === DEFAULT_BACKEND_URL;
+  const uploadAudioInputRef = useRef<HTMLInputElement | null>(null);
 
   // Keep decoded AudioBuffers attached per song ID so switching songs preserves stems
   const songAudioBuffersRef = useRef<Map<string, { buffer: AudioBuffer; name: string }>>(new Map());
@@ -712,6 +714,8 @@ export function App() {
   const applyTranscriptionPayload = async (
     payload: {
       song: SongData;
+      detectedMode?: string;
+      engine?: string;
       bandAudioBase64?: string;
       pianoAudioBase64?: string;
     },
@@ -737,7 +741,8 @@ export function App() {
     setActiveSongId(newSong.id);
     setPlaybackMode('song-plus-piano');
     setShowSetlist(false);
-    showToast(`Transcribed ${newSong.notes.length} notes from ${sourceLabel}!`);
+    const modeTag = payload.detectedMode ? ` · ${payload.detectedMode.replace('_', ' ')}` : '';
+    showToast(`Transcribed ${newSong.notes.length} notes${modeTag} from ${sourceLabel}!`);
   };
 
   const pollTranscriptionJob = async (
@@ -784,6 +789,8 @@ export function App() {
         detail?: string;
         result?: {
           song: SongData;
+          detectedMode?: string;
+          engine?: string;
           bandAudioBase64?: string;
           pianoAudioBase64?: string;
         };
@@ -1387,6 +1394,7 @@ export function App() {
                 </span>
               </div>
               <input
+                ref={uploadAudioInputRef}
                 type="file"
                 accept="audio/*,.mp3,.wav,.m4a,.ogg,.flac"
                 hidden
@@ -1436,6 +1444,12 @@ export function App() {
               </button>
             </div>
 
+            {isDefaultModalBackend && (
+              <div className="yt-cloud-note">
+                YouTube blocks direct downloads from cloud servers (bot verification). For instant transcription, upload your MP3/M4A above — or paste a link here to preview & copy for Colab.
+              </div>
+            )}
+
             <form className="yt-form" onSubmit={handleTranscribeYouTubeNow}>
               <input
                 type="url"
@@ -1450,7 +1464,21 @@ export function App() {
                 {ytLoading ? <Loader2 size={14} className="spin" /> : 'Transcribe'}
               </button>
             </form>
-            {ytError && <div className="yt-error">{ytError}</div>}
+            {ytError && (
+              <div className="yt-error">
+                <div>{ytError}</div>
+                {/bot verification|blocked/i.test(ytError) && (
+                  <button
+                    type="button"
+                    className="yt-upload-fallback-btn"
+                    disabled={ytLoading}
+                    onClick={() => uploadAudioInputRef.current?.click()}
+                  >
+                    <FileAudio size={13} /> Upload MP3 / M4A Instead
+                  </button>
+                )}
+              </div>
+            )}
 
             {parsedYt && (
               <div className="yt-preview-card">
