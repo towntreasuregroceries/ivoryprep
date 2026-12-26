@@ -149,7 +149,7 @@ export function App() {
 
   // Live backend request progress
   const [txStatus, setTxStatus] = useState<string | null>(null);
-  const [songType, setSongType] = useState<'full_band' | 'full_mix' | 'solo_piano'>('full_band');
+  const [songType, setSongType] = useState<'auto' | 'full_band' | 'full_mix' | 'solo_piano'>('auto');
 
   // YouTube immediate transcription state
   const [ytInput, setYtInput] = useState('');
@@ -750,11 +750,13 @@ export function App() {
       const startedAt = Date.now();
       let consecutiveNetworkErrors = 0;
       const modeLabel =
-        songType === 'full_band'
-          ? 'Blending harmonic stems & transcribing'
-          : songType === 'full_mix'
-            ? 'Transcribing full mix'
-            : 'Transcribing solo piano';
+        songType === 'auto'
+          ? 'Auto-detecting mix & transcribing'
+          : songType === 'full_band'
+            ? 'Blending harmonic stems & transcribing'
+            : songType === 'full_mix'
+              ? 'Transcribing full mix'
+              : 'Transcribing solo piano';
 
       while (true) {
         const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
@@ -841,11 +843,13 @@ export function App() {
 
     setYtLoading(true);
     setTxStatus(
-      songType === 'full_band'
-        ? 'Downloading, blending harmonic stems & transcribing…'
-        : songType === 'full_mix'
-          ? 'Downloading & transcribing full mix…'
-          : 'Downloading & running Transkun V2 transcription…'
+      songType === 'auto'
+        ? 'Downloading, auto-detecting mix & transcribing…'
+        : songType === 'full_band'
+          ? 'Downloading, blending harmonic stems & transcribing…'
+          : songType === 'full_mix'
+            ? 'Downloading & transcribing full mix…'
+            : 'Downloading & running Transkun V2 Aug transcription…'
     );
     try {
       const res = await fetch(`${apiBase}/transcribe`, {
@@ -1301,6 +1305,14 @@ export function App() {
             <div className="segmented" style={{ marginBottom: 8, width: '100%' }} role="group" aria-label="Audio Source Type">
               <button
                 type="button"
+                className={`seg-btn ${songType === 'auto' ? 'active' : ''}`}
+                style={{ flex: 1 }}
+                onClick={() => setSongType('auto')}
+              >
+                Auto
+              </button>
+              <button
+                type="button"
                 className={`seg-btn ${songType === 'full_band' ? 'active' : ''}`}
                 style={{ flex: 1 }}
                 onClick={() => setSongType('full_band')}
@@ -1325,17 +1337,19 @@ export function App() {
               </button>
             </div>
 
-            {/* 2. Direct MP3 / WAV / M4A Transcription via Modal Transkun V2 */}
+            {/* 2. Direct MP3 / WAV / M4A Transcription via Modal Transkun V2 Aug */}
             <label className="upload-hero-btn" style={{ cursor: ytLoading ? 'wait' : 'pointer' }}>
               <FileAudio size={20} />
               <div>
                 <strong>{ytLoading ? 'Transcribing…' : 'Upload MP3 / Audio to Transcribe'}</strong>
                 <span>
-                  {songType === 'full_band'
-                    ? 'Removes drums/vocals while keeping piano + keys/other + bass so full-band sections are transcribed.'
-                    : songType === 'full_mix'
-                      ? 'Transcribes the entire song directly with zero stem cuts (fastest; catches every chord section).'
-                      : '44.1kHz normalized solo piano with gentle leveling to keep inner voicings & cluster chords.'}
+                  {songType === 'auto'
+                    ? 'Auto-detects solo piano vs full band, uses Transkun V2 Aug + CQT ghost filtering (zero switching).'
+                    : songType === 'full_band'
+                      ? 'Removes drums/vocals, blends harmonic stems, and cross-checks weak notes against piano.wav.'
+                      : songType === 'full_mix'
+                        ? 'Transcribes the entire song directly with zero stem cuts (fastest; catches every chord section).'
+                        : '44.1kHz normalized solo piano with gentle leveling to keep inner voicings & cluster chords.'}
                 </span>
               </div>
               <input

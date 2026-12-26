@@ -31,10 +31,14 @@ APP_NAME = "ivoryprep-transcriber"
 
 app = modal.App(APP_NAME)
 
-# Container image with ffmpeg, yt-dlp, Transkun V2, Demucs, and FastAPI
+TRANSKUN_V2_AUG_DIR = Path("/opt/models/transkun_v2_aug")
+TRANSKUN_V2_AUG_GDRIVE_ID = "1Hg5ua8vYdtg1Y-MnXD0mLyhRK9Srd7hm"
+TRANSKUN_V2_AUG_SHA256 = "8bd6b4b5ddf9ce8c5f296a57859eec9f166cd337c35245ec2a2576d90be68c4c"
+
+# Container image with ffmpeg, yt-dlp, Transkun V2 (+ V2 Aug checkpoint), Demucs, and FastAPI
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .apt_install("ffmpeg", "git", "libsndfile1")
+    .apt_install("ffmpeg", "git", "libsndfile1", "unzip")
     .pip_install(
         "fastapi[standard]>=0.115.0",
         "python-multipart>=0.0.12",
@@ -44,10 +48,41 @@ image = (
         "librosa>=0.10.2",
         "soundfile>=0.12.1",
         "demucs>=4.0.1",
+        "gdown>=5.2.0",
         "torch>=2.2.0,<2.6.0",
         "torchaudio>=2.2.0,<2.6.0",
     )
+    .run_commands(
+        "mkdir -p /opt/models/transkun_v2_aug && ("
+        f"gdown --id {TRANSKUN_V2_AUG_GDRIVE_ID} -O /tmp/tk_v2_aug.zip && "
+        "unzip -q -o /tmp/tk_v2_aug.zip -d /opt/models/transkun_v2_aug && "
+        "rm -f /tmp/tk_v2_aug.zip && "
+        "echo 'Transkun V2 Aug downloaded'"
+        ") || echo 'WARNING: Transkun V2 Aug download failed; falling back to built-in checkpoint'"
+    )
 )
+
+
+def _find_transkun_v2_aug() -> tuple[Path, Path] | None:
+    """Locate and SHA-256 verify the downloaded Transkun V2 Aug checkpoint + config."""
+    import hashlib
+
+    if not TRANSKUN_V2_AUG_DIR.exists():
+        return None
+    pts = sorted(TRANSKUN_V2_AUG_DIR.rglob("*.pt"))
+    confs = sorted(TRANSKUN_V2_AUG_DIR.rglob("*.conf"))
+    if not pts or not confs:
+        return None
+    for pt in pts:
+        h = hashlib.sha256()
+        with pt.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        if h.hexdigest() == TRANSKUN_V2_AUG_SHA256:
+            # Prefer a .conf in the same folder as the checkpoint
+            local_confs = sorted(pt.parent.glob("*.conf"))
+            return pt, (local_confs[0] if local_confs else confs[0])
+    return None
 
 
 def _slugify(name: str) -> str:
@@ -406,6 +441,101 @@ def _filter_synth_bleed_notes(inst_notes: list[dict]) -> list[dict]:
     return cleaned
 
 
+def _detect_song_type(y, sr: int) -> tuple[Literal["solo_piano", "full_band"], dict]:
+    """Fast (~1-2s) HPSS + spectral-flatness router: solo_piano vs full_band."""
+    import librosa
+    import numpy as np
+
+    if y is None or len(y) == 0 or sr <= 0:
+        return "full_band", {"percRatio": 0.0, "flatness": 0.0, "reason": "empty_audio"}
+
+    # Analyze the loudest 20-second window (skips quiet intros/outros & keeps CPU cost tiny)
+    win_len = min(len(y), int(20 * sr))
+    if len(y) > win_len:
+        hop = max(1, int(2 * sr))
+        best_pos = 0
+        best_rms = -1.0
+        for pos in range(0, len(y) - win_len + 1, hop):
+            seg = y[pos : pos + win_len]
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            if rms > best_rms:
+                best_rms = rms
+                best_pos = pos
+        clip = y[best_pos : best_pos + win_len]
+    else:
+        clip = y
+
+    y_harm, y_perc = librosa.effects.hpss(clip)
+    rms_harm = float(np.sqrt(np.mean(y_harm * y_harm)))
+    rms_perc = float(np.sqrt(np.mean(y_perc * y_perc)))
+    perc_ratio = rms_perc / (rms_harm + rms_perc + 1e-8)
+    flatness = float(np.median(librosa.feature.spectral_flatness(y=clip)))
+
+    is_full_band = perc_ratio >= 0.28 or flatness >= 0.012
+    chosen: Literal["solo_piano", "full_band"] = "full_band" if is_full_band else "solo_piano"
+    return chosen, {
+        "percRatio": round(perc_ratio, 4),
+        "flatness": round(flatness, 5),
+        "chosen": chosen,
+    }
+
+
+def _filter_cqt_ghost_notes(inst_notes: list[dict], piano_wav: Path) -> list[dict]:
+    """Cross-check weak/short/high notes against isolated piano.wav CQT energy.
+
+    Strong notes (vel >= 38, pitch < 84, dur >= 0.09s) are always preserved so
+    inner chord voicings survive. Only borderline bleed candidates from other/bass
+    stems are dropped when isolated piano energy at that pitch is near silence.
+    """
+    if not inst_notes or not piano_wav.exists():
+        return inst_notes
+    try:
+        import librosa
+        import numpy as np
+
+        sr = 22050
+        hop_length = 512
+        y_p, _ = librosa.load(str(piano_wav), sr=sr, mono=True)
+        if len(y_p) < sr // 4:
+            return inst_notes
+        cqt = np.abs(
+            librosa.cqt(
+                y_p,
+                sr=sr,
+                hop_length=hop_length,
+                fmin=float(librosa.midi_to_hz(21)),  # A0
+                n_bins=88,
+                bins_per_octave=12,
+            )
+        )
+        global_med = float(np.median(cqt)) + 1e-8
+        n_frames = cqt.shape[1]
+        fps = sr / float(hop_length)
+
+        kept: list[dict] = []
+        for rn in inst_notes:
+            p = rn["pitch"]
+            dur = rn["end"] - rn["start"]
+            vel = rn["velocity"]
+            is_borderline = vel < 38 or p >= 84 or dur < 0.09
+            if not is_borderline or not (21 <= p <= 108):
+                kept.append(rn)
+                continue
+            f0 = max(0, min(n_frames - 1, int((rn["start"] - 0.02) * fps)))
+            f1 = max(f0 + 1, min(n_frames, int((rn["start"] + 0.12) * fps) + 1))
+            bin_idx = p - 21
+            peak_e = float(np.max(cqt[bin_idx, f0:f1]))
+            local_med = float(np.median(cqt[:, f0:f1])) + 1e-8
+            # Drop only when the isolated piano stem has practically no energy at this pitch
+            if peak_e < max(global_med * 0.45, local_med * 0.35):
+                continue
+            kept.append(rn)
+        return kept
+    except Exception:
+        # Never fail transcription if optional CQT verification errors out
+        return inst_notes
+
+
 def _normalize_for_transkun(src: Path, dst: Path, gentle_level: bool = False) -> Path:
     """Convert any audio to clean 44.1kHz stereo PCM WAV without pumping tails.
 
@@ -473,7 +603,9 @@ def _build_harmonic_mix(stem_dir: Path, out_wav: Path) -> Path | None:
     return out_wav
 
 
-def _separate_full_band(audio_path: Path, work_dir: Path, device_flag: str = "cpu") -> tuple[Path, Path | None]:
+def _separate_full_band(
+    audio_path: Path, work_dir: Path, device_flag: str = "cpu"
+) -> tuple[Path, Path | None, Path | None]:
     sep_root = work_dir / "stems"
     sep_root.mkdir(parents=True, exist_ok=True)
     # Normalize to clean 44.1kHz stereo WAV so Demucs handles phone M4A/MP3 reliably
@@ -512,20 +644,21 @@ def _separate_full_band(audio_path: Path, work_dir: Path, device_flag: str = "cp
     stem_dir = sep_root / "htdemucs_6s" / norm_wav.stem
     piano_wav = stem_dir / "piano.wav"
     piano_mp3 = _to_mp3(piano_wav, work_dir / "isolated_piano.mp3", "128k") if piano_wav.exists() else None
+    piano_wav_opt = piano_wav if piano_wav.exists() else None
 
     harmonic_wav = _build_harmonic_mix(stem_dir, work_dir / "harmonic_mix.wav")
     if harmonic_wav is not None:
-        return harmonic_wav, piano_mp3
-    if piano_wav.exists():
-        return piano_wav, piano_mp3
-    return norm_wav, None
+        return harmonic_wav, piano_mp3, piano_wav_opt
+    if piano_wav_opt is not None:
+        return piano_wav_opt, piano_mp3, piano_wav_opt
+    return norm_wav, None, None
 
 
 def _run_transcription_pipeline(
     audio_path: Path,
     title: str,
     work_dir: Path,
-    song_type: Literal["solo_piano", "full_band", "full_mix"] = "full_band",
+    song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = "auto",
 ) -> dict:
     import librosa
     import pretty_midi
@@ -534,12 +667,23 @@ def _run_transcription_pipeline(
     slug = _slugify(title)
     device_flag = "cuda" if torch.cuda.is_available() else "cpu"
 
+    # Load mono audio once for auto-routing, tempo detection, and duration metadata
+    y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
+    audio_dur = float(len(y)) / float(sr) if sr else 0.0
+
+    route_info: dict | None = None
+    if song_type == "auto":
+        resolved_type, route_info = _detect_song_type(y, sr)
+    else:
+        resolved_type = song_type
+
     # Always export compressed original.mp3 so IvoryPrep's "Song + Piano" mode works
     orig_mp3 = _to_mp3(audio_path, work_dir / "original.mp3", "128k")
 
     piano_mp3: Path | None = None
-    if song_type == "full_band":
-        raw_tx_wav, piano_mp3 = _separate_full_band(audio_path, work_dir, device_flag)
+    piano_wav: Path | None = None
+    if resolved_type == "full_band":
+        raw_tx_wav, piano_mp3, piano_wav = _separate_full_band(audio_path, work_dir, device_flag)
     else:
         raw_tx_wav = audio_path
 
@@ -547,12 +691,15 @@ def _run_transcription_pipeline(
     tx_wav = _normalize_for_transkun(raw_tx_wav, work_dir / "tx_input_44k.wav", gentle_level=False)
 
     mid_path = work_dir / f"{slug}.mid"
-    subprocess.run(
-        ["transkun", str(tx_wav), str(mid_path), "--device", device_flag],
-        check=True,
-    )
+    v2_aug = _find_transkun_v2_aug()
+    tx_cmd = ["transkun", str(tx_wav), str(mid_path), "--device", device_flag]
+    engine_label = "Transkun V2"
+    if v2_aug is not None:
+        weight_path, conf_path = v2_aug
+        tx_cmd.extend(["--weight", str(weight_path), "--conf", str(conf_path)])
+        engine_label = "Transkun V2 Aug"
+    subprocess.run(tx_cmd, check=True)
 
-    y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
     tempo_est, _ = librosa.beat.beat_track(y=y, sr=sr)
     bpm_val = float(tempo_est[0] if hasattr(tempo_est, "__len__") else tempo_est) or 100.0
     bpm = max(40, min(220, round(bpm_val)))
@@ -560,11 +707,10 @@ def _run_transcription_pipeline(
     pm = pretty_midi.PrettyMIDI(str(mid_path))
     raw_notes_sec: list[dict] = []
     pedal_intervals: list[tuple[float, float]] = []
-    audio_dur = float(len(y)) / float(sr) if sr else 0.0
 
     # Filter phantom resonance/bleed blips while keeping soft inner voicings & grace notes intact.
-    min_vel = 14 if song_type == "solo_piano" else 20
-    min_dur = 0.04 if song_type == "solo_piano" else 0.05
+    min_vel = 14 if resolved_type == "solo_piano" else 20
+    min_dur = 0.04 if resolved_type == "solo_piano" else 0.05
 
     for inst in pm.instruments:
         if inst.is_drum:
@@ -588,8 +734,11 @@ def _run_transcription_pipeline(
         # Merge sustained notes split into rapid same-pitch hits by reverb/shimmer
         inst_notes = _merge_retriggered_notes(inst_notes)
         # Remove ultra-high bell/shimmer synth harmonic clusters mistaken for piano
-        if song_type != "solo_piano":
+        if resolved_type != "solo_piano":
             inst_notes = _filter_synth_bleed_notes(inst_notes)
+        # Verify borderline weak/short/high notes against isolated piano.wav CQT energy
+        if resolved_type == "full_band" and piano_wav is not None:
+            inst_notes = _filter_cqt_ghost_notes(inst_notes, piano_wav)
         _apply_sustain_pedal(inst_notes, inst_pedals)
         raw_notes_sec.extend(inst_notes)
 
@@ -629,7 +778,7 @@ def _run_transcription_pipeline(
     song_data = {
         "id": f"modal-{slug}",
         "title": title,
-        "artist": "Transkun V2",
+        "artist": f"{engine_label} ({resolved_type})",
         "bpm": bpm,
         "timeSignature": [4, 4],
         "keyPc": int(key_pc),
@@ -643,8 +792,12 @@ def _run_transcription_pipeline(
 
     result: dict = {
         "song": song_data,
+        "detectedMode": resolved_type,
+        "engine": engine_label,
         "bandAudioBase64": base64.b64encode(orig_mp3.read_bytes()).decode("ascii"),
     }
+    if route_info is not None:
+        result["routeInfo"] = route_info
     if piano_mp3 and piano_mp3.exists():
         result["pianoAudioBase64"] = base64.b64encode(piano_mp3.read_bytes()).decode("ascii")
     return result
@@ -663,7 +816,7 @@ def _run_transcription_pipeline(
 def transcribe_audio_worker(
     audio_bytes: bytes,
     filename: str,
-    song_type: Literal["solo_piano", "full_band", "full_mix"] = "full_band",
+    song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = "auto",
 ) -> dict:
     work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_job_"))
     try:
@@ -690,7 +843,7 @@ def fastapi_app():
     from fastapi.middleware.cors import CORSMiddleware
     from pydantic import BaseModel
 
-    web_app = FastAPI(title="IvoryPrep Transkun V2 API")
+    web_app = FastAPI(title="IvoryPrep Transkun V2 Aug API")
     web_app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -700,22 +853,24 @@ def fastapi_app():
 
     class TranscribeRequest(BaseModel):
         url: str
-        song_type: Literal["solo_piano", "full_band", "full_mix"] = "solo_piano"
+        song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = "auto"
 
     @web_app.get("/health")
     def health():
+        v2_aug_ready = _find_transkun_v2_aug() is not None
         return {
             "ok": True,
-            "engine": "transkun-v2",
-            "version": 7,
+            "engine": "transkun-v2-aug" if v2_aug_ready else "transkun-v2",
+            "v2AugLoaded": v2_aug_ready,
+            "version": 8,
             "asyncJobs": True,
-            "modes": ["full_band", "full_mix", "solo_piano"],
+            "modes": ["auto", "full_band", "full_mix", "solo_piano"],
         }
 
     @web_app.post("/transcribe-file-async")
     async def transcribe_file_async(
         file: UploadFile = File(...),
-        song_type: Literal["solo_piano", "full_band", "full_mix"] = Form("full_band"),
+        song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = Form("auto"),
     ):
         data = await file.read()
         if not data:
@@ -804,7 +959,7 @@ def fastapi_app():
     @web_app.post("/transcribe-file")
     async def transcribe_file(
         file: UploadFile = File(...),
-        song_type: Literal["solo_piano", "full_band", "full_mix"] = Form("solo_piano"),
+        song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = Form("auto"),
     ):
         work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_file_"))
         try:
