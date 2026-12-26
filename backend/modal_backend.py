@@ -132,54 +132,198 @@ def _apply_sustain_pedal(raw_notes_sec: list[dict], pedal_intervals: list[tuple[
             rn["sustain_end"] = min(sustain_end, rn["start"] + 8.0)
 
 
-def _infer_bar_chords(notes: list[dict], total_beats: int, beats_per_bar: int = 4) -> list[dict]:
+# Krumhansl-Schmuckler tonal hierarchy profiles (12 pitch classes starting at tonic)
+_KS_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+_KS_MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+
+# Chord templates: (suffix, intervals, complexity_penalty)
+_CHORD_TEMPLATES: list[tuple[str, tuple[int, ...], float]] = [
+    ("", (0, 4, 7), 0.00),
+    ("m", (0, 3, 7), 0.00),
+    ("7", (0, 4, 7, 10), 0.06),
+    ("maj7", (0, 4, 7, 11), 0.06),
+    ("m7", (0, 3, 7, 10), 0.05),
+    ("m7b5", (0, 3, 6, 10), 0.11),
+    ("dim", (0, 3, 6), 0.10),
+    ("sus4", (0, 5, 7), 0.08),
+    ("sus2", (0, 2, 7), 0.09),
+    ("6", (0, 4, 7, 9), 0.10),
+    ("m6", (0, 3, 7, 9), 0.11),
+    ("add9", (0, 2, 4, 7), 0.10),
+]
+
+_MAJOR_SCALE_INTERVALS = {0, 2, 4, 5, 7, 9, 11}
+_MINOR_SCALE_INTERVALS = {0, 2, 3, 5, 7, 8, 10}
+
+
+def _pearson(a: list[float], b: list[float]) -> float:
+    n = len(a)
+    ma = sum(a) / n
+    mb = sum(b) / n
+    num = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+    da = math.sqrt(sum((x - ma) ** 2 for x in a))
+    db = math.sqrt(sum((y - mb) ** 2 for y in b))
+    if da == 0 or db == 0:
+        return -1.0
+    return num / (da * db)
+
+
+def _detect_key(notes: list[dict], total_beats: int) -> tuple[int, bool]:
+    """Detect song tonic (0..11) and mode using Krumhansl-Schmuckler correlation.
+
+    Uses the entire song's duration*velocity-weighted pitch-class histogram so an
+    intro chord (e.g. bVII / Ab in Bb major) never hijacks the song's key.
+    """
+    if not notes:
+        return 0, False
+
+    hist = [0.0] * 12
+    tail_start = max(0.0, float(total_beats) - 8.0)
+    for n in notes:
+        dur = max(0.08, float(n.get("sustainBeats", n["durationBeats"])))
+        vel = max(10.0, float(n["velocity"])) / 100.0
+        w = dur * vel
+        # Give gentle extra weight to bass roots and the final cadence bars
+        if n["pitch"] < 55:
+            w *= 1.35
+        if n["startBeat"] >= tail_start:
+            w *= 1.25
+        hist[n["pitch"] % 12] += w
+
+    best_score = -2.0
+    best_key = (0, False)
+    for tonic in range(12):
+        rotated = [hist[(tonic + i) % 12] for i in range(12)]
+        maj_score = _pearson(rotated, _KS_MAJOR)
+        if maj_score > best_score:
+            best_score = maj_score
+            best_key = (tonic, False)
+        min_score = _pearson(rotated, _KS_MINOR)
+        if min_score > best_score:
+            best_score = min_score
+            best_key = (tonic, True)
+    return best_key
+
+
+def _match_chord_window(
+    window_notes: list[dict],
+    key_pc: int | None = None,
+    key_minor: bool = False,
+) -> tuple[int, str, int | None] | None:
+    if not window_notes:
+        return None
+
+    pc_weight = [0.0] * 12
+    bass_weight = [0.0] * 12
+    lowest_note: dict | None = None
+    for n in window_notes:
+        dur = max(0.08, float(n.get("sustainBeats", n["durationBeats"])))
+        vel = max(10.0, float(n["velocity"])) / 100.0
+        w = dur * vel
+        pc = n["pitch"] % 12
+        pc_weight[pc] += w
+        if n["pitch"] < 58:
+            bass_weight[pc] += w * (1.6 if n["pitch"] < 48 else 1.2)
+            if lowest_note is None or n["pitch"] < lowest_note["pitch"]:
+                lowest_note = n
+
+    total_w = sum(pc_weight)
+    if total_w <= 0:
+        return None
+
+    norm_pc = [w / total_w for w in pc_weight]
+
+    # Identify strongest bass pitch class independently of chord root (for slash chords)
+    bass_pc: int | None = None
+    if max(bass_weight) > 0:
+        bass_pc = max(range(12), key=lambda pc: bass_weight[pc])
+    elif lowest_note is not None:
+        bass_pc = lowest_note["pitch"] % 12
+
+    scale_pcs: set[int] | None = None
+    if key_pc is not None:
+        intervals = _MINOR_SCALE_INTERVALS if key_minor else _MAJOR_SCALE_INTERVALS
+        scale_pcs = {(key_pc + iv) % 12 for iv in intervals}
+
+    best_score = -999.0
+    best_root = bass_pc if bass_pc is not None else max(range(12), key=lambda pc: norm_pc[pc])
+    best_qual = ""
+
+    for root in range(12):
+        # Skip roots that barely appear in the window unless they are strong bass
+        root_energy = norm_pc[root]
+        for qual, ivs, penalty in _CHORD_TEMPLATES:
+            tone_pcs = {(root + iv) % 12 for iv in ivs}
+            in_chord = sum(norm_pc[pc] for pc in tone_pcs)
+            out_chord = 1.0 - in_chord
+            # Coverage: reward templates whose tones are actually present
+            covered = sum(1 for pc in tone_pcs if norm_pc[pc] >= 0.08) / len(tone_pcs)
+            # Mild root preference when root matches bass or has strong weight
+            root_bonus = 0.08 if bass_pc == root else 0.0
+            root_bonus += 0.05 * min(1.0, root_energy * 3.0)
+            # Diatonic bonus keeps ambiguous slash/cluster chords faithful to the song key
+            diatonic_bonus = 0.0
+            if scale_pcs is not None and tone_pcs.issubset(scale_pcs):
+                diatonic_bonus = 0.045
+            score = in_chord * 1.15 + covered * 0.45 - out_chord * 0.55 - penalty + root_bonus + diatonic_bonus
+            if score > best_score:
+                best_score = score
+                best_root = root
+                best_qual = qual
+
+    # Only emit slash bass when a genuine low bass note differs from the chord root
+    slash_bass: int | None = None
+    if bass_pc is not None and bass_pc != best_root and norm_pc[bass_pc] >= 0.06:
+        slash_bass = bass_pc
+
+    return best_root, best_qual, slash_bass
+
+
+def _infer_bar_chords(
+    notes: list[dict],
+    total_beats: int,
+    beats_per_bar: int = 4,
+    key_pc: int | None = None,
+    key_minor: bool = False,
+) -> list[dict]:
+    """Infer half-bar (2-beat) chords with slash-bass support, merging repeats."""
+    step = 2 if beats_per_bar >= 4 else beats_per_bar
     chords: list[dict] = []
-    for b in range(0, int(total_beats), beats_per_bar):
-        bar_notes = [n for n in notes if b <= n["startBeat"] < b + beats_per_bar]
-        if not bar_notes:
+
+    for b in range(0, int(total_beats), step):
+        # Include notes sounding inside [b, b + step) (not just starting in it)
+        win_notes = [
+            n
+            for n in notes
+            if n["startBeat"] < b + step
+            and n["startBeat"] + max(n["durationBeats"], n.get("sustainBeats", 0.0)) > b + 0.05
+        ]
+        matched = _match_chord_window(win_notes, key_pc=key_pc, key_minor=key_minor)
+        if matched is None:
+            continue
+        root_pc, quality, bass_pc = matched
+
+        # Merge consecutive identical chords inside the same bar for clean sheet music
+        if (
+            chords
+            and (b % beats_per_bar != 0)
+            and chords[-1]["rootPc"] == root_pc
+            and chords[-1]["quality"] == quality
+            and chords[-1].get("bassPc") == bass_pc
+            and chords[-1]["startBeat"] + chords[-1]["durationBeats"] == b
+        ):
+            chords[-1]["durationBeats"] += step
             continue
 
-        # Weight each pitch class by duration * velocity so bleed artifacts don't distort chords
-        pc_weight = [0.0] * 12
-        bass_weight = [0.0] * 12
-        for n in bar_notes:
-            w = max(0.1, float(n.get("sustainBeats", n["durationBeats"]))) * (float(n["velocity"]) / 100.0)
-            pc = n["pitch"] % 12
-            pc_weight[pc] += w
-            if n["pitch"] < 62:
-                # Favor lower register slightly for root detection
-                bass_weight[pc] += w * (1.5 if n["pitch"] < 52 else 1.0)
-
-        # Pick strongest bass pitch class if bass notes exist, otherwise strongest overall pitch class
-        if max(bass_weight) > 0:
-            root_pc = max(range(12), key=lambda pc: bass_weight[pc])
-        else:
-            root_pc = max(range(12), key=lambda pc: pc_weight[pc])
-
-        total_w = sum(pc_weight) or 1.0
-        # Only count pitch classes with meaningful energy (>= 12% of the bar)
-        strong_pcs = {pc for pc in range(12) if pc_weight[pc] / total_w >= 0.12}
-        strong_pcs.add(root_pc)
-
-        has_min3 = ((root_pc + 3) % 12) in strong_pcs
-        has_maj3 = ((root_pc + 4) % 12) in strong_pcs
-        has_min7 = ((root_pc + 10) % 12) in strong_pcs
-        has_maj7 = ((root_pc + 11) % 12) in strong_pcs
-        quality = ""
-        if has_min3 and not has_maj3:
-            quality = "m7" if has_min7 else "m"
-        elif has_maj7:
-            quality = "maj7"
-        elif has_min7:
-            quality = "7"
-        chords.append(
-            {
-                "startBeat": b,
-                "durationBeats": beats_per_bar,
-                "rootPc": root_pc,
-                "quality": quality,
-            }
-        )
+        evt: dict = {
+            "startBeat": b,
+            "durationBeats": step,
+            "rootPc": root_pc,
+            "quality": quality,
+        }
+        if bass_pc is not None:
+            evt["bassPc"] = bass_pc
+        chords.append(evt)
     return chords
 
 
@@ -388,7 +532,8 @@ def _run_transcription_pipeline(
         default=16.0,
     )
     total_beats = int(math.ceil(max(max_beat, audio_dur * bpm / 60.0) / 4.0) * 4)
-    chords = _infer_bar_chords(notes, total_beats, 4)
+    key_pc, key_minor = _detect_key(notes, total_beats)
+    chords = _infer_bar_chords(notes, total_beats, 4, key_pc=key_pc, key_minor=key_minor)
 
     pedal_intervals.sort(key=lambda iv: iv[0])
     pedal_events = [
@@ -405,12 +550,8 @@ def _run_transcription_pipeline(
         "artist": "Transkun V2",
         "bpm": bpm,
         "timeSignature": [4, 4],
-        "keyPc": chords[0]["rootPc"] if chords else 0,
-        "keyMinor": bool(
-            chords
-            and chords[0]["quality"].startswith("m")
-            and not chords[0]["quality"].startswith("maj")
-        ),
+        "keyPc": int(key_pc),
+        "keyMinor": bool(key_minor),
         "totalBeats": total_beats,
         "notes": notes,
         "chords": chords,
@@ -484,7 +625,7 @@ def fastapi_app():
         return {
             "ok": True,
             "engine": "transkun-v2",
-            "version": 4,
+            "version": 5,
             "asyncJobs": True,
             "modes": ["full_band", "full_mix", "solo_piano"],
         }

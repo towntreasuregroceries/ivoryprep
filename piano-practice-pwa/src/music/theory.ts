@@ -128,7 +128,7 @@ const DIATONIC_SHARP: Array<[number, number]> = [
 ];
 const DIATONIC_FLAT: Array<[number, number]> = [
   [0, 0], [1, -1], [1, 0], [2, -1], [2, 0], [3, 0],
-  [4, -1], [4, 0], [5, 0], [6, -1], [6, 0], [6, 0],
+  [4, -1], [4, 0], [5, -1], [5, 0], [6, -1], [6, 0],
 ];
 
 // Order of sharps/flats in key signatures as diatonic pitch classes (0=C .. 6=B)

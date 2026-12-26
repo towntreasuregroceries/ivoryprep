@@ -72,28 +72,166 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
     }
   }, [playheadX]);
 
-  const renderedNotes = useMemo(() => {
-    return song.notes.map((note) => {
+  const chordColumns = useMemo(() => {
+    const ONSET_GROUP_BEATS = 0.14;
+    const mapped = song.notes.map((note) => {
       const pitch = note.pitch + transposeSemitones;
       const pos = midiToStaffPosition(pitch, targetKeyPc, song.keyMinor);
       const isTreble = note.hand === 'R' ? pitch >= 55 : pitch >= 62;
       const y = isTreble ? stepToTrebleY(pos.step) : stepToBassY(pos.step);
-      const x = beatToX(note.startBeat) + 12;
-
-      // Ledger lines if outside the 5 staff lines
-      const ledgerYs: number[] = [];
-      if (isTreble) {
-        for (let s = 40; s <= pos.step; s += 2) ledgerYs.push(stepToTrebleY(s));
-        for (let s = 28; s >= pos.step; s -= 2) ledgerYs.push(stepToTrebleY(s));
-      } else {
-        for (let s = 26; s <= pos.step; s += 2) ledgerYs.push(stepToBassY(s));
-        for (let s = 12; s >= pos.step; s -= 2) ledgerYs.push(stepToBassY(s));
-      }
-
       const isActive =
         currentBeat >= note.startBeat && currentBeat < note.startBeat + note.durationBeats;
       const isMuted = note.hand === 'L' ? muteLH : muteRH;
-      return { note, x, y, pos, isTreble, ledgerYs, isActive, isMuted };
+      return { note, pitch, pos, isTreble, y, isActive, isMuted };
+    });
+
+    type MappedNote = (typeof mapped)[number];
+    interface ChordCol {
+      key: string;
+      startBeat: number;
+      maxDuration: number;
+      x: number;
+      isTreble: boolean;
+      hand: 'L' | 'R';
+      stemUp: boolean;
+      stemX: number;
+      stemY1: number;
+      stemY2: number;
+      isActive: boolean;
+      isMuted: boolean;
+      ledgerYs: number[];
+      notes: Array<
+        MappedNote & {
+          headOffsetX: number;
+          accOffsetX: number;
+        }
+      >;
+    }
+
+    // Group notes played together on the same staff + hand into one chord column
+    const buckets: MappedNote[][] = [];
+    const sorted = [...mapped].sort(
+      (a, b) =>
+        a.note.startBeat - b.note.startBeat ||
+        (a.isTreble === b.isTreble ? 0 : a.isTreble ? -1 : 1) ||
+        a.note.hand.localeCompare(b.note.hand) ||
+        a.pos.step - b.pos.step
+    );
+
+    for (const item of sorted) {
+      const match = buckets.find((bucket) => {
+        const ref = bucket[0];
+        return (
+          ref.isTreble === item.isTreble &&
+          ref.note.hand === item.note.hand &&
+          Math.abs(item.note.startBeat - ref.note.startBeat) <= ONSET_GROUP_BEATS
+        );
+      });
+      if (match) {
+        match.push(item);
+      } else {
+        buckets.push([item]);
+      }
+    }
+
+    return buckets.map((group): ChordCol => {
+      // Deduplicate identical diatonic pitch steps with same accidental inside one onset
+      const byStep = new Map<string, MappedNote>();
+      for (const item of group) {
+        const k = `${item.pos.step}:${item.pos.accidental}`;
+        const prev = byStep.get(k);
+        if (!prev || item.note.velocity > prev.note.velocity) {
+          byStep.set(k, item);
+        }
+      }
+      const unique = Array.from(byStep.values()).sort((a, b) => a.pos.step - b.pos.step);
+
+      const startBeat = unique[0].note.startBeat;
+      const isTreble = unique[0].isTreble;
+      const hand = unique[0].note.hand;
+      const x = beatToX(startBeat) + 12;
+      const maxDuration = unique.reduce((m, n) => Math.max(m, n.note.durationBeats), 0);
+      const isActive = unique.some((n) => n.isActive);
+      const isMuted = unique.every((n) => n.isMuted);
+
+      // Standard engraving stem direction: treble/RH usually up unless very high, bass/LH down unless very low
+      const avgStep = unique.reduce((s, n) => s + n.pos.step, 0) / unique.length;
+      const stemUp = isTreble ? avgStep < 37 : avgStep < 18;
+      const stemX = stemUp ? x + 5 : x - 5;
+
+      // Offset adjacent 2nd/cluster noteheads to avoid overlapping blobs
+      const positioned = unique.map((item) => ({
+        ...item,
+        headOffsetX: 0,
+        accOffsetX: 0,
+      }));
+      if (stemUp) {
+        for (let i = 1; i < positioned.length; i++) {
+          if (
+            positioned[i].pos.step - positioned[i - 1].pos.step <= 1 &&
+            positioned[i - 1].headOffsetX === 0
+          ) {
+            positioned[i].headOffsetX = 9.8;
+          }
+        }
+      } else {
+        for (let i = positioned.length - 2; i >= 0; i--) {
+          if (
+            positioned[i + 1].pos.step - positioned[i].pos.step <= 1 &&
+            positioned[i + 1].headOffsetX === 0
+          ) {
+            positioned[i].headOffsetX = -9.8;
+          }
+        }
+      }
+
+      // Stagger accidentals horizontally when two altered notes are close vertically
+      let accColumn = 0;
+      let lastAccStep = -999;
+      for (let i = positioned.length - 1; i >= 0; i--) {
+        if (!positioned[i].pos.accidental) continue;
+        if (Math.abs(lastAccStep - positioned[i].pos.step) <= 4) {
+          accColumn = (accColumn + 1) % 3;
+        } else {
+          accColumn = 0;
+        }
+        positioned[i].accOffsetX = accColumn * 9;
+        lastAccStep = positioned[i].pos.step;
+      }
+
+      const minY = Math.min(...positioned.map((n) => n.y));
+      const maxY = Math.max(...positioned.map((n) => n.y));
+      const stemY1 = stemUp ? maxY : minY;
+      const stemY2 = stemUp ? minY - 26 : maxY + 26;
+
+      // Collect unique ledger lines for the entire chord column
+      const ledgerSet = new Set<number>();
+      for (const n of positioned) {
+        if (isTreble) {
+          for (let s = 40; s <= n.pos.step; s += 2) ledgerSet.add(stepToTrebleY(s));
+          for (let s = 28; s >= n.pos.step; s -= 2) ledgerSet.add(stepToTrebleY(s));
+        } else {
+          for (let s = 26; s <= n.pos.step; s += 2) ledgerSet.add(stepToBassY(s));
+          for (let s = 12; s >= n.pos.step; s -= 2) ledgerSet.add(stepToBassY(s));
+        }
+      }
+
+      return {
+        key: `${hand}-${isTreble ? 'T' : 'B'}-${unique[0].note.id}`,
+        startBeat,
+        maxDuration,
+        x,
+        isTreble,
+        hand,
+        stemUp,
+        stemX,
+        stemY1,
+        stemY2,
+        isActive,
+        isMuted,
+        ledgerYs: Array.from(ledgerSet),
+        notes: positioned,
+      };
     });
   }, [song, transposeSemitones, targetKeyPc, currentBeat, muteLH, muteRH]);
 
@@ -247,7 +385,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
 
           {/* Chord symbols above bars */}
           {song.chords.map((chord, idx) => {
-            const x = beatToX(chord.startBeat) + 10;
+            const x = beatToX(chord.startBeat) + 8;
             const sym = formatChordSymbol(chord, transposeSemitones, targetKeyPc, song.keyMinor);
             const active =
               currentBeat >= chord.startBeat && currentBeat < chord.startBeat + chord.durationBeats;
@@ -256,7 +394,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                 key={`ch-${idx}`}
                 x={x}
                 y={38}
-                fontSize={14}
+                fontSize={12.5}
                 fontWeight={active ? 800 : 700}
                 fill={active ? '#0f766e' : '#1f1b16'}
                 fontFamily="system-ui, -apple-system, sans-serif"
@@ -266,56 +404,93 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             );
           })}
 
-          {/* Notes */}
-          {renderedNotes.map(({ note, x, y, pos, ledgerYs, isActive, isMuted }) => {
-            const fill = isMuted
+          {/* Grouped Chord Columns (shared stems, staggered 2nds, deduplicated ledger lines) */}
+          {chordColumns.map((col) => {
+            const fill = col.isMuted
               ? '#b9b2a5'
-              : note.hand === 'R'
-                ? isActive
+              : col.hand === 'R'
+                ? col.isActive
                   ? '#0f766e'
                   : '#14b8a6'
-                : isActive
+                : col.isActive
                   ? '#b45309'
                   : '#d97706';
-            const isHollow = note.durationBeats >= 2;
+            const isWhole = col.maxDuration >= 3.5;
+            const isHollow = col.maxDuration >= 1.75;
+            const isEighth = col.maxDuration < 0.72;
+            const hasRightOffset = col.notes.some((n) => n.headOffsetX > 0);
+            const hasLeftOffset = col.notes.some((n) => n.headOffsetX < 0);
 
             return (
-              <g key={note.id} opacity={isMuted ? 0.42 : 1}>
-                {ledgerYs.map((ly, li) => (
+              <g key={col.key} opacity={col.isMuted ? 0.42 : 1}>
+                {col.ledgerYs.map((ly, li) => (
                   <line
                     key={li}
-                    x1={x - 9}
-                    x2={x + 9}
+                    x1={col.x - (hasLeftOffset ? 18 : 9)}
+                    x2={col.x + (hasRightOffset ? 18 : 9)}
                     y1={ly}
                     y2={ly}
                     stroke="#3b352c"
                     strokeWidth={1}
                   />
                 ))}
-                {pos.accidental && (
-                  <text x={x - 13} y={y + 4} fontSize={12} fill={fill} fontWeight={600}>
-                    {pos.accidental}
-                  </text>
+
+                {/* Single shared vertical stem for the entire chord */}
+                {!isWhole && (
+                  <line
+                    x1={col.stemX}
+                    x2={col.stemX}
+                    y1={col.stemY1}
+                    y2={col.stemY2}
+                    stroke={fill}
+                    strokeWidth={1.35}
+                  />
                 )}
-                <ellipse
-                  cx={x}
-                  cy={y}
-                  rx={5.5}
-                  ry={4.1}
-                  transform={`rotate(-18 ${x} ${y})`}
-                  fill={isHollow ? '#f7f2e7' : fill}
-                  stroke={fill}
-                  strokeWidth={isHollow ? 1.8 : 0.8}
-                />
-                {/* Stem */}
-                <line
-                  x1={note.hand === 'R' ? x + 5 : x - 5}
-                  x2={note.hand === 'R' ? x + 5 : x - 5}
-                  y1={y}
-                  y2={note.hand === 'R' ? y - 26 : y + 26}
-                  stroke={fill}
-                  strokeWidth={1.3}
-                />
+
+                {/* Subtle eighth-note flag for short notes/chords */}
+                {isEighth && !isWhole && (
+                  <path
+                    d={
+                      col.stemUp
+                        ? `M ${col.stemX} ${col.stemY2} Q ${col.stemX + 8} ${col.stemY2 + 6} ${col.stemX + 5} ${col.stemY2 + 15}`
+                        : `M ${col.stemX} ${col.stemY2} Q ${col.stemX + 8} ${col.stemY2 - 6} ${col.stemX + 5} ${col.stemY2 - 15}`
+                    }
+                    fill="none"
+                    stroke={fill}
+                    strokeWidth={1.5}
+                    strokeLinecap="round"
+                  />
+                )}
+
+                {/* Noteheads & staggered accidentals */}
+                {col.notes.map((n) => {
+                  const nx = col.x + n.headOffsetX;
+                  return (
+                    <React.Fragment key={n.note.id}>
+                      {n.pos.accidental && (
+                        <text
+                          x={col.x - 13 - n.accOffsetX}
+                          y={n.y + 4}
+                          fontSize={12}
+                          fill={fill}
+                          fontWeight={600}
+                        >
+                          {n.pos.accidental}
+                        </text>
+                      )}
+                      <ellipse
+                        cx={nx}
+                        cy={n.y}
+                        rx={5.5}
+                        ry={4.1}
+                        transform={`rotate(-18 ${nx} ${n.y})`}
+                        fill={isHollow ? '#f7f2e7' : fill}
+                        stroke={fill}
+                        strokeWidth={isHollow ? 1.8 : 0.8}
+                      />
+                    </React.Fragment>
+                  );
+                })}
               </g>
             );
           })}
