@@ -99,8 +99,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
         const prevEnd = prev.startBeat + prev.durationBeats;
         const gap = n.startBeat - prevEnd;
         const isDisplayStutter =
-          (ioi < 0.20 && gap < 0.08 && n.velocity <= prev.velocity + 12) ||
-          (gap <= 0.04 && n.durationBeats < 0.22 && n.velocity <= prev.velocity + 6);
+          ioi < 0.18 && gap < 0.08 && n.velocity <= prev.velocity + 10;
         if (isDisplayStutter) {
           prev.durationBeats = Math.max(prev.durationBeats, n.startBeat + n.durationBeats - prev.startBeat);
           prev.velocity = Math.max(prev.velocity, n.velocity);

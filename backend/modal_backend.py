@@ -410,11 +410,13 @@ def _apply_sustain_pedal(
                 for p_start, p_end in pedal_intervals:
                     if p_start <= sustain_end + catch_sec and p_end > sustain_end:
                         sustain_end = p_end
-            # Stop sustain just before the same pitch is struck again so re-played notes articulate cleanly
+            # Stop sustain (and pedal-extended visual end) just before the same pitch is struck again
             if idx + 1 < len(pitch_notes):
                 next_start = pitch_notes[idx + 1]["start"]
                 if sustain_end > next_start - 0.015:
-                    sustain_end = max(rn["end"], next_start - 0.015)
+                    sustain_end = max(rn["start"] + 0.03, next_start - 0.015)
+                if already_pedal_extended and rn["end"] > next_start - 0.02:
+                    rn["end"] = max(rn["start"] + 0.03, next_start - 0.02)
             # Safety cap so a stuck pedal never rings forever while letting long chords breathe
             rn["sustain_end"] = min(sustain_end, rn["start"] + 12.0)
 
@@ -854,21 +856,28 @@ def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
                 deburst.extend(dict(r) for r in pitch_notes[i:j])
             i = j
 
-        # Step 2: Merge adjacent/overlapping tail fragments of the same sustained note
+        # Step 2: Merge adjacent/overlapping tail fragments of the same sustained note.
+        # IMPORTANT: Transkun V2 Aug outputs pedal-extended note ends, so real re-played
+        # arpeggio notes have gap <= 0ms even 400–2000ms apart! ALWAYS guard by IOI.
         cur = dict(deburst[0])
         for nxt in deburst[1:]:
             gap = nxt["start"] - cur["end"]
             ioi = nxt["start"] - cur["start"]
             nxt_dur = nxt["end"] - nxt["start"]
-            is_overlap_or_microgap = gap <= 0.035 and nxt["velocity"] <= cur["velocity"] + 9
+            is_stutter_overlap = ioi <= 0.11 and nxt["velocity"] <= cur["velocity"] + 8
             is_tail_fragment = (
-                gap <= 0.075
-                and (
-                    (ioi <= 0.115 and nxt["velocity"] <= cur["velocity"] + 6)
-                    or (nxt["velocity"] <= cur["velocity"] - 6 and nxt_dur <= 0.16)
-                )
+                gap <= 0.06
+                and ioi <= 0.125
+                and nxt_dur <= 0.14
+                and nxt["velocity"] <= cur["velocity"] + 4
             )
-            if is_overlap_or_microgap or is_tail_fragment:
+            is_faint_echo = (
+                gap <= 0.025
+                and ioi <= 0.18
+                and nxt_dur <= 0.14
+                and nxt["velocity"] <= cur["velocity"] - 14
+            )
+            if is_stutter_overlap or is_tail_fragment or is_faint_echo:
                 cur["end"] = max(cur["end"], nxt["end"])
                 cur["velocity"] = max(cur["velocity"], nxt["velocity"])
             else:
@@ -1711,7 +1720,7 @@ def fastapi_app():
             "ok": True,
             "engine": "transkun-v2-aug" if v2_aug_ready else "transkun-v2",
             "v2AugLoaded": v2_aug_ready,
-            "version": 13,
+            "version": 14,
             "asyncJobs": True,
             "asyncYouTube": True,
             "exactBeatMap": True,
@@ -1722,6 +1731,7 @@ def fastapi_app():
             "adaptiveStemMix": True,
             "fixedGhostFilter": True,
             "stutterCollapse": True,
+            "arpeggioSafeMerge": True,
             "cleanChords": True,
             "compoundMeter": True,
             "geminiPolish": bool(os.getenv("GEMINI_API_KEY", "").strip()),

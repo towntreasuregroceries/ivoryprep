@@ -212,7 +212,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
       const bottomY = hitY - (note.startBeat - currentBeat) * pxPerBeat;
       const topY = hitY - (noteEnd - currentBeat) * pxPerBeat;
       const rawH = bottomY - topY;
-      const h = Math.max(4.5, rawH);
+      const h = rawH > 7 ? rawH - 1.5 : Math.max(4.5, rawH);
 
       const isActive = currentBeat >= note.startBeat && currentBeat < noteEnd;
       const isMuted = note.hand === 'L' ? muteLH : muteRH;
