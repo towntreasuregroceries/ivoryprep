@@ -138,13 +138,33 @@ def _infer_bar_chords(notes: list[dict], total_beats: int, beats_per_bar: int = 
         bar_notes = [n for n in notes if b <= n["startBeat"] < b + beats_per_bar]
         if not bar_notes:
             continue
-        low = min(bar_notes, key=lambda x: x["pitch"])
-        root_pc = low["pitch"] % 12
-        pcs = {n["pitch"] % 12 for n in bar_notes}
-        has_min3 = ((root_pc + 3) % 12) in pcs
-        has_maj3 = ((root_pc + 4) % 12) in pcs
-        has_min7 = ((root_pc + 10) % 12) in pcs
-        has_maj7 = ((root_pc + 11) % 12) in pcs
+
+        # Weight each pitch class by duration * velocity so bleed artifacts don't distort chords
+        pc_weight = [0.0] * 12
+        bass_weight = [0.0] * 12
+        for n in bar_notes:
+            w = max(0.1, float(n.get("sustainBeats", n["durationBeats"]))) * (float(n["velocity"]) / 100.0)
+            pc = n["pitch"] % 12
+            pc_weight[pc] += w
+            if n["pitch"] < 62:
+                # Favor lower register slightly for root detection
+                bass_weight[pc] += w * (1.5 if n["pitch"] < 52 else 1.0)
+
+        # Pick strongest bass pitch class if bass notes exist, otherwise strongest overall pitch class
+        if max(bass_weight) > 0:
+            root_pc = max(range(12), key=lambda pc: bass_weight[pc])
+        else:
+            root_pc = max(range(12), key=lambda pc: pc_weight[pc])
+
+        total_w = sum(pc_weight) or 1.0
+        # Only count pitch classes with meaningful energy (>= 12% of the bar)
+        strong_pcs = {pc for pc in range(12) if pc_weight[pc] / total_w >= 0.12}
+        strong_pcs.add(root_pc)
+
+        has_min3 = ((root_pc + 3) % 12) in strong_pcs
+        has_maj3 = ((root_pc + 4) % 12) in strong_pcs
+        has_min7 = ((root_pc + 10) % 12) in strong_pcs
+        has_maj7 = ((root_pc + 11) % 12) in strong_pcs
         quality = ""
         if has_min3 and not has_maj3:
             quality = "m7" if has_min7 else "m"
@@ -163,19 +183,48 @@ def _infer_bar_chords(notes: list[dict], total_beats: int, beats_per_bar: int = 
     return chords
 
 
-def _separate_full_band(audio_path: Path, work_dir: Path) -> tuple[Path, Path | None]:
+def _separate_full_band(audio_path: Path, work_dir: Path, device_flag: str = "cpu") -> tuple[Path, Path | None]:
     sep_root = work_dir / "stems"
     sep_root.mkdir(parents=True, exist_ok=True)
+    # Normalize to clean 44.1kHz stereo WAV so Demucs handles phone M4A/MP3 reliably
+    norm_wav = work_dir / "input_44k.wav"
     subprocess.run(
-        ["demucs", "-n", "htdemucs_6s", "-o", str(sep_root), str(audio_path)],
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(audio_path),
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            str(norm_wav),
+        ],
         check=True,
     )
-    stem_dir = sep_root / "htdemucs_6s" / audio_path.stem
+    subprocess.run(
+        [
+            "demucs",
+            "-n",
+            "htdemucs_6s",
+            "--shifts",
+            "0",
+            "-d",
+            device_flag,
+            "-o",
+            str(sep_root),
+            str(norm_wav),
+        ],
+        check=True,
+    )
+    stem_dir = sep_root / "htdemucs_6s" / norm_wav.stem
     piano_wav = stem_dir / "piano.wav"
     if piano_wav.exists():
         piano_mp3 = _to_mp3(piano_wav, work_dir / "isolated_piano.mp3", "128k")
         return piano_wav, piano_mp3
-    return audio_path, None
+    return norm_wav, None
 
 
 def _run_transcription_pipeline(
@@ -189,18 +238,18 @@ def _run_transcription_pipeline(
     import torch
 
     slug = _slugify(title)
+    device_flag = "cuda" if torch.cuda.is_available() else "cpu"
 
     # Always export compressed original.mp3 so IvoryPrep's "Song + Piano" mode works
     orig_mp3 = _to_mp3(audio_path, work_dir / "original.mp3", "128k")
 
     piano_mp3: Path | None = None
     if song_type == "full_band":
-        tx_wav, piano_mp3 = _separate_full_band(audio_path, work_dir)
+        tx_wav, piano_mp3 = _separate_full_band(audio_path, work_dir, device_flag)
     else:
         tx_wav = audio_path
 
     mid_path = work_dir / f"{slug}.mid"
-    device_flag = "cuda" if torch.cuda.is_available() else "cpu"
     subprocess.run(
         ["transkun", str(tx_wav), str(mid_path), "--device", device_flag],
         check=True,
@@ -216,6 +265,10 @@ def _run_transcription_pipeline(
     pedal_intervals: list[tuple[float, float]] = []
     audio_dur = float(len(y)) / float(sr) if sr else 0.0
 
+    # Filter faint/ultra-short bleed hallucinations from separated full-band stems
+    min_vel = 22 if song_type == "full_band" else 1
+    min_dur = 0.08 if song_type == "full_band" else 0.04
+
     for inst in pm.instruments:
         if inst.is_drum:
             continue
@@ -223,12 +276,16 @@ def _run_transcription_pipeline(
         pedal_intervals.extend(inst_pedals)
         inst_notes: list[dict] = []
         for n in inst.notes:
+            dur = float(n.end) - float(n.start)
+            vel = int(n.velocity)
+            if vel < min_vel or dur < min_dur:
+                continue
             inst_notes.append(
                 {
                     "pitch": int(n.pitch),
                     "start": float(n.start),
                     "end": max(float(n.start) + 0.05, float(n.end)),
-                    "velocity": int(n.velocity),
+                    "velocity": vel,
                 }
             )
         _apply_sustain_pedal(inst_notes, inst_pedals)
@@ -301,7 +358,7 @@ def _run_transcription_pipeline(
     # gpu="T4" once a payment method is added in Modal Billing settings.
     cpu=2.0,
     memory=4096,
-    timeout=600,
+    timeout=900,
     scaledown_window=60,
 )
 @modal.asgi_app()

@@ -149,6 +149,7 @@ export function App() {
 
   // Live backend request progress
   const [txStatus, setTxStatus] = useState<string | null>(null);
+  const [songType, setSongType] = useState<'full_band' | 'solo_piano'>('full_band');
 
   // YouTube immediate transcription state
   const [ytInput, setYtInput] = useState('');
@@ -542,11 +543,15 @@ export function App() {
 
     setYtError(null);
     setYtLoading(true);
-    setTxStatus(`Uploading & transcribing "${file.name}" with Transkun V2… (CPU may take 1–3 min)`);
+    setTxStatus(
+      songType === 'full_band'
+        ? `Isolating piano stem (htdemucs_6s) & transcribing "${file.name}"… (CPU may take 3–6 min)`
+        : `Transcribing solo piano "${file.name}" with Transkun V2… (CPU may take 1–3 min)`
+    );
     try {
       const form = new FormData();
       form.append('file', file);
-      form.append('song_type', 'solo_piano');
+      form.append('song_type', songType);
       const res = await fetch(`${apiBase}/transcribe-file`, {
         method: 'POST',
         body: form,
@@ -599,12 +604,16 @@ export function App() {
     }
 
     setYtLoading(true);
-    setTxStatus('Downloading & running neural transcription…');
+    setTxStatus(
+      songType === 'full_band'
+        ? 'Downloading, isolating piano stem & transcribing…'
+        : 'Downloading & running Transkun V2 transcription…'
+    );
     try {
       const res = await fetch(`${apiBase}/transcribe`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: parsed.normalizedUrl }),
+        body: JSON.stringify({ url: parsed.normalizedUrl, song_type: songType }),
       });
       if (!res.ok) {
         const contentType = res.headers.get('content-type') ?? '';
@@ -703,7 +712,7 @@ export function App() {
             type="button"
             className={`mode-btn ${playbackMode === 'song-plus-piano' ? 'active' : ''}`}
             onClick={() => setPlaybackMode('song-plus-piano')}
-            title="Play transcribed piano together with the original song (auto-transposed!)"
+            title="Play transcribed piano with the original song (song stays in original key; transpose is visual-only)"
           >
             <Headphones size={13} /> Song + Piano
           </button>
@@ -1050,12 +1059,36 @@ export function App() {
               </button>
             </div>
 
-            {/* 1. Direct MP3 / WAV / M4A Transcription via Modal Transkun V2 */}
+            {/* 1. Audio Source Type (Isolate Piano for Full Band vs Direct Solo Piano) */}
+            <div className="segmented" style={{ marginBottom: 8, width: '100%' }} role="group" aria-label="Audio Source Type">
+              <button
+                type="button"
+                className={`seg-btn ${songType === 'full_band' ? 'active' : ''}`}
+                style={{ flex: 1 }}
+                onClick={() => setSongType('full_band')}
+              >
+                Full Band (Isolate Piano)
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${songType === 'solo_piano' ? 'active' : ''}`}
+                style={{ flex: 1 }}
+                onClick={() => setSongType('solo_piano')}
+              >
+                Solo Piano Only
+              </button>
+            </div>
+
+            {/* 2. Direct MP3 / WAV / M4A Transcription via Modal Transkun V2 */}
             <label className="upload-hero-btn" style={{ cursor: ytLoading ? 'wait' : 'pointer' }}>
               <FileAudio size={20} />
               <div>
                 <strong>{ytLoading ? 'Transcribing…' : 'Upload MP3 / Audio to Transcribe'}</strong>
-                <span>Runs Transkun V2 directly on your Modal server — returns notes + synced audio.</span>
+                <span>
+                  {songType === 'full_band'
+                    ? 'Separates piano stem (htdemucs_6s) then runs Transkun V2 for clean chords.'
+                    : 'Runs Transkun V2 directly on solo piano audio (fastest & purest).'}
+                </span>
               </div>
               <input
                 type="file"
