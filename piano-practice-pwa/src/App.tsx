@@ -168,7 +168,7 @@ interface BackendHealth {
 /** Human-readable diagnosis for a failed backend call (fetch vs HTTP). */
 function describeBackendFailure(err: unknown, apiBase: string, code?: number): string {
   if (code === 404) {
-    return `Transcription server returned 404 — the Modal app is not deployed or has stopped. Redeploy it from GitHub → Actions → "Deploy Modal Backend" → Run workflow, or use the Colab notebook (Copy URL for Colab).`;
+    return `Transcription server returned 404 — nothing is answering at that URL. If you are using the Colab tunnel, re-run section 7 and paste the new URL (it changes every session). Otherwise the Modal app is stopped.`;
   }
   if (code === 429) {
     return `Transcription server is rate-limited (HTTP 429). Wait a minute and retry, or use Colab.`;
@@ -1982,6 +1982,22 @@ export function App() {
             </button>
             {showServerTools && (
               <>
+                <div className="server-setup-hint">
+                  <strong>Use your free Colab notebook as the backend</strong>
+                  <ol>
+                    <li>Open the notebook and run <em>section 7 — Live API tunnel</em>.</li>
+                    <li>Copy the <code>https://….trycloudflare.com</code> URL it prints.</li>
+                    <li>Paste it into <em>Server URL</em> below, then upload an MP3 here —
+                      it transcribes on the free T4 GPU, nothing is billed.</li>
+                  </ol>
+                  <a className="copy-btn" href={COLAB_URL} target="_blank" rel="noreferrer">
+                    <ExternalLink size={12} /> Open the notebook (section 7)
+                  </a>
+                  <p className="server-setup-note">
+                    A Modal deploy of the same API works too, if you ever raise its limit. The URL
+                    changes every Colab session, so re-paste it when the runtime restarts.
+                  </p>
+                </div>
             {/* 1. Audio Source Type */}
             <div className="segmented" style={{ marginBottom: 8, width: '100%' }} role="group" aria-label="Audio Source Type">
               <button
@@ -2019,13 +2035,21 @@ export function App() {
             </div>
 
             {/* 2. Direct MP3 / WAV / M4A Transcription via Modal Transkun V2 Aug */}
+            {backendHealth.state === 'ok' && (
+              <div className="server-connected-note">
+                Connected to your GPU backend
+                {backendHealth.version ? ` (v${backendHealth.version})` : ''} — upload an MP3 and it
+                comes back as sheet music with the backing track attached.
+              </div>
+            )}
+
             <label className="upload-hero-btn" style={{ cursor: ytLoading ? 'wait' : 'pointer' }}>
               <FileAudio size={20} />
               <div>
                 <strong>{ytLoading ? 'Transcribing…' : 'Upload MP3 / Audio to Transcribe'}</strong>
                 <span>
                   {songType === 'auto'
-                    ? 'Auto-detects solo piano vs full band, uses Transkun V2 Aug + CQT ghost filtering (zero switching).'
+                    ? 'Auto-detects solo piano vs full band, then runs BS-RoFormer + de-reverb + Transkun V2 + PM2S on your GPU backend.'
                     : songType === 'full_band'
                       ? 'Removes drums/vocals, blends harmonic stems, and cross-checks weak notes against piano.wav.'
                       : songType === 'full_mix'
