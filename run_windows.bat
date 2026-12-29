@@ -158,6 +158,20 @@ if "%MODE%"=="safe" (
     echo   Installing the ByteDance piano engine...
     python -m pip install piano-transcription-inference --quiet || goto :fail
   )
+  REM That package imports audioread without declaring it (librosa 0.10 dropped it),
+  REM so verify the import really works and repair it instead of failing mid-song.
+  python -c "import piano_transcription_inference" >nul 2>nul
+  if errorlevel 1 (
+    echo   Repairing the ByteDance engine dependencies ^(audioread^)...
+    python -m pip install audioread torchlibrosa mido --quiet
+  )
+  python -c "import piano_transcription_inference" >nul 2>nul
+  if errorlevel 1 (
+    echo   [!] The ByteDance engine still cannot import. Run this to see why:
+    echo         .venv\Scripts\python -c "import piano_transcription_inference"
+  ) else (
+    echo   ByteDance engine ready.
+  )
 )
 
 REM A package can quietly replace the CUDA torch build with the CPU one.
@@ -169,23 +183,29 @@ if errorlevel 1 (
 python -c "import torch;print('  GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU only')"
 
 REM ---------- 6. Player ----------
-if not exist "piano-practice-pwa\dist\index.html" (
-  where npm >nul 2>nul
-  if errorlevel 1 (
+REM Always rebuild: `git pull` changes piano-practice-pwa\src, and a stale dist
+REM silently serves an old UI (that is how an already-fixed bug kept reappearing).
+where npm >nul 2>nul
+if errorlevel 1 (
+  if exist "piano-practice-pwa\dist\index.html" (
+    echo   [i] Node.js missing - serving the existing dist as-is ^(may be outdated^).
+    echo       Install Node.js from https://nodejs.org to keep it in sync.
+    echo.
+  ) else (
     echo   [i] Player not built and Node.js missing - the server runs without it.
     echo       Install Node.js from https://nodejs.org and re-run, or open
     echo       https://towntreasuregroceries.github.io/ivoryprep/ and paste the URL
     echo       printed below into its Server URL box.
     echo.
-  ) else (
-    echo   Building the player once ^(npm install + build^)...
-    pushd piano-practice-pwa
-    call npm install --silent || goto :buildfail
-    call npm run build || goto :buildfail
-    popd
-    echo   Player built.
-    echo.
   )
+) else (
+  echo   Building the player ^(npm install + build^)...
+  pushd piano-practice-pwa
+  call npm install --silent || goto :buildfail
+  call npm run build || goto :buildfail
+  popd
+  echo   Player built.
+  echo.
 )
 
 REM ---------- 7. Start ----------
