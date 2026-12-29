@@ -157,6 +157,33 @@ def ensure_tools(work_dir: Path) -> Dict[str, str]:
     return notes
 
 
+def available_engines() -> Dict[str, bool]:
+    """Which transcription engines can actually run here."""
+    import importlib.util  # noqa: PLC0415
+
+    transkun_ok = shutil.which('transkun') is not None
+    if not transkun_ok:
+        try:
+            transkun_ok = importlib.util.find_spec('transkun') is not None
+        except Exception:
+            transkun_ok = False
+    try:
+        bytedance_ok = importlib.util.find_spec('piano_transcription_inference') is not None
+    except Exception:
+        bytedance_ok = False
+    return {'transkun': transkun_ok, 'bytedance': bytedance_ok}
+
+
+def resolve_model(requested: str, engines: Dict[str, bool]) -> str:
+    """Downgrade to an engine that exists instead of failing on the first song."""
+    needs_transkun = requested in ('auto', 'hybrid', 'transkun', 'transkun_no_ext')
+    if needs_transkun and not engines['transkun'] and engines['bytedance']:
+        return 'bytedance'
+    if requested == 'bytedance' and not engines['bytedance'] and engines['transkun']:
+        return 'auto'
+    return requested
+
+
 def missing_tools() -> list[str]:
     missing = []
     if shutil.which('ffmpeg') is None:
@@ -288,6 +315,7 @@ def build_app(static_dir: Optional[Path] = None):
             'ready': _PIPELINE is not None,
             'pipelineError': _PIPELINE_ERROR,
             'missingTools': missing_tools(),
+            'engines': available_engines(),
             'tools': dict(TOOL_NOTES),
             'device': device_report(),
             'model': CONFIG['model'],
@@ -443,21 +471,31 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     ensure_tools(DEFAULT_WORK_DIR)
     device = device_report()
+
+    engines = available_engines()
+    effective_model = resolve_model(CONFIG['model'], engines)
+    if effective_model != CONFIG['model']:
+        print(f"  [i] model '{CONFIG['model']}' is unavailable here -> using '{effective_model}'")
+        configure(model=effective_model)
     print('=' * 64)
     print('IvoryPrep local backend')
     print(f"  torch      : {device.get('torch') or 'not installed'}")
     print(f"  cuda       : {device.get('cuda')}  {device.get('gpu') or ''} {device.get('vramGb') or ''}")
     print(f"  model      : {CONFIG['model']}   separator: {CONFIG['separator']}")
     print(f"  work dir   : {DEFAULT_WORK_DIR}")
+    print(f"  engines    : transkun={'yes' if engines['transkun'] else 'no'} "
+          f"bytedance={'yes' if engines['bytedance'] else 'no'}")
     print(f"  ffmpeg     : {TOOL_NOTES.get('ffmpeg', '?')}")
     print(f"  transkun   : {TOOL_NOTES.get('transkun', '?')}")
     tools = missing_tools()
-    if tools:
-        print(f"  [WARN] missing: {', '.join(tools)} — transcription will fail until fixed")
-        if 'ffmpeg' in tools:
-            print('         fix: pip install imageio-ffmpeg   (or winget install Gyan.FFmpeg)')
-        if 'transkun' in tools:
-            print('         fix: pip install transkun')
+    if 'ffmpeg' in tools:
+        print('  [WARN] no ffmpeg — fix: pip install imageio-ffmpeg (or winget install Gyan.FFmpeg)')
+    if not engines['transkun'] and not engines['bytedance']:
+        print('  [WARN] no transcription engine installed yet — install one:')
+        print('         pip install transkun                      (best; Python 3.11/3.12)')
+        print('         pip install piano-transcription-inference (any Python, no compiler)')
+    elif not engines['transkun']:
+        print('  [i] Transkun V2 not installed here — the ByteDance engine will be used.')
     print('=' * 64)
 
     threading.Thread(target=worker_loop, daemon=True).start()

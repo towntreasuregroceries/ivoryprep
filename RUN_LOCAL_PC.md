@@ -79,7 +79,12 @@ the server running, the app still does everything except live upload.
 
 ## 1. One-time install (Windows)
 
-1. **Python 3.11** from python.org — tick *Add python.exe to PATH*.
+1. **Python 3.12** from python.org — tick *Add python.exe to PATH*.
+   Use **3.12 or 3.11, not 3.13+**: Transkun V2's `ncls` dependency only ships
+   prebuilt wheels for those two versions, and on 3.13 pip tries to compile it
+   and fails with *"Microsoft Visual C++ 14.0 or greater is required"*. The
+   launcher now picks 3.12/3.11 automatically and offers `winget` if neither is
+   installed.
 2. **ffmpeg** and **cloudflared**:
 
    ```powershell
@@ -182,6 +187,7 @@ and no mixed-content problem even without a tunnel — just open
 
 | Symptom | Fix |
 |---|---|
+| `error: Microsoft Visual C++ 14.0 ... ncls` / `Failed building wheel for ncls` | You are on Python 3.13+. Install Python 3.12 (or let the launcher offer winget) and run again — `ncls` has no 3.13 wheel. Nothing needs changing on your GPU side. |
 | `No module named 'fastapi'` (or numpy) at startup | A half-finished first install. Re-run `run_windows.bat` — it now checks the packages on **every** run instead of trusting `.venv` to exist, and repairs what's missing. |
 | `/health` green but upload says `500` | Watch the console — usually `transkun` missing, or a file ffmpeg can't decode. Note the server bundles its own ffmpeg, so a missing system ffmpeg is no longer a blocker. |
 | `[WARN] missing: ffmpeg` | `pip install imageio-ffmpeg` (the launcher installs it), or `winget install Gyan.FFmpeg`. |
