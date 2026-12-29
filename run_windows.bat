@@ -138,15 +138,43 @@ REM ---------- 3. pipeline packages (never needs a C++ compiler) ----------
 echo   Checking the pipeline packages ^(numpy, fastapi, librosa, demucs...^)
 python -m pip install -r backend\requirements-local.txt --quiet || goto :fail
 
-REM ---------- 4. Transkun V2 (optional, needs Python 3.11/3.12) ----------
-if "%MODE%"=="full" (
-  echo   Installing the Transkun V2 engine...
-  python -m pip install -r backend\requirements-transkun.txt --quiet
-  if errorlevel 1 (
-    echo   [!] Transkun could not be installed - using the ByteDance engine instead.
-    set "MODE=safe"
-  )
+REM ---------- 4. Accuracy engine: Transkun V2 in its own Python 3.11 ----------
+REM  Transkun's 'ncls' dependency publishes Windows wheels only up to CPython 3.11,
+REM  so a 3.12/3.13 main venv can never install it (it tries to compile C++). We
+REM  build a small dedicated environment that owns torch CUDA + transkun and drive
+REM  its console script as a subprocess - same GPU, no compiler, no touching main.
+REM  Costs ~2.5 GB once. Skip with:  set IVORYPREP_SKIP_TRANSKUN=1
+if /I "%IVORYPREP_SKIP_TRANSKUN%"=="1" goto :transkun_done
+python scripts\transkun_available.py >nul 2>nul
+if not errorlevel 1 (
+  echo   Accuracy engine ready ^(Transkun V2^).
+  goto :transkun_done
 )
+py -3.11 -c "import sys" >nul 2>nul
+if errorlevel 1 (
+  echo   [i] Python 3.11 not found - that is what the GPU accuracy engine needs.
+  echo       Install it once ^(30 seconds^), then re-run this file:
+  echo         winget install -e --id Python.Python.3.11
+  echo       ByteDance will be used until then.
+  goto :transkun_done
+)
+echo   Building the GPU accuracy engine ^(one time, ~2.5 GB: torch CUDA + Transkun V2^)...
+echo   This is the model that uses your NVIDIA card for note accuracy.
+py -3.11 -m venv .venv311
+if errorlevel 1 goto :transkun_failed
+".venv311\Scripts\python.exe" -m pip install --upgrade pip --quiet
+".venv311\Scripts\python.exe" -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118 --quiet
+if errorlevel 1 goto :transkun_failed
+".venv311\Scripts\python.exe" -m pip install -r backend\requirements-transkun.txt --quiet
+if errorlevel 1 goto :transkun_failed
+".venv311\Scripts\python.exe" -c "import torch;print('   engine torch:', torch.__version__, 'cuda:', torch.cuda.is_available())"
+if exist ".venv311\Scripts\transkun.exe" goto :transkun_done
+:transkun_failed
+echo   [!] The GPU accuracy engine could not be installed - using ByteDance instead.
+echo       Re-run this file to retry, or skip it forever with:
+echo         set IVORYPREP_SKIP_TRANSKUN=1
+if exist ".venv311" rmdir /s /q ".venv311"
+:transkun_done
 
 REM ---------- 4b. YouTube: solver scripts + a JS runtime ----------
 REM 2026 YouTube needs a JavaScript engine to unscramble formats. Deno via the pip
@@ -169,13 +197,14 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if "%MODE%"=="full" (
-  python -c "import shutil;raise SystemExit(0 if shutil.which('transkun') else 1)" >nul 2>nul
-  if errorlevel 1 (
-    echo   [!] Transkun is installed but its 'transkun' command is not on PATH.
-    echo       Falling back to the ByteDance engine.
+python scripts\transkun_available.py >nul 2>nul
+if errorlevel 1 (
+  if "%MODE%"=="full" (
+    echo   [!] No Transkun engine found - falling back to ByteDance.
     set "MODE=safe"
   )
+) else (
+  python scripts\transkun_available.py
 )
 
 if "%MODE%"=="safe" (

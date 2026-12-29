@@ -32,6 +32,11 @@ def defined_at_module_level(table: symtable.SymbolTable) -> set:
     return names
 
 
+def is_module_dunder(name: str) -> bool:
+    """__file__, __name__, __doc__ ... are provided by the import system, not the file."""
+    return name.startswith('__') and name.endswith('__')
+
+
 def scan(table: symtable.SymbolTable, defined: set, missing: dict) -> None:
     for symbol in table.get_symbols():
         name = symbol.get_name()
@@ -40,6 +45,7 @@ def scan(table: symtable.SymbolTable, defined: set, missing: dict) -> None:
             and not symbol.is_assigned()
             and name not in defined
             and not hasattr(builtins, name)
+            and not is_module_dunder(name)
         ):
             missing.setdefault(name, set()).add(table.get_name())
     for child in table.get_children():

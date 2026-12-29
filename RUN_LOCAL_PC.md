@@ -225,6 +225,66 @@ YouTube challenges hardest. Downloads are serialized, so there is no burst-rate
 problem. Cookies are only needed for private/age-restricted/members-only content;
 treat a cookies file like a password, and prefer a throwaway account.
 
+### The GPU accuracy engine (Transkun V2)
+
+Yes — your `NVIDIA P104-100` is enough, and this is the model that uses it. Transkun V2
+is the state of the art on piano note accuracy and materially better than ByteDance on
+inner voices, which is exactly what a choir-heavy track needs.
+
+Why it needs its own environment: Transkun depends on `ncls`, whose **Windows wheels stop
+at CPython 3.11**. Your main venv is 3.13, so `pip install transkun` there can only try
+to compile C++ and fail. So the launcher builds a small dedicated environment that owns
+its own CUDA torch, and the server drives its console script as a subprocess — same GPU,
+no compiler, main venv untouched.
+
+**Setup (automatic):** install Python 3.11 once, then re-run `run_windows.bat`:
+
+```bat
+winget install -e --id Python.Python.3.11
+```
+
+The launcher then creates `.venv311` and installs `torch+torchaudio` (cu118) and
+`transkun` — about **2.5 GB**, one time. It prints:
+
+```
+   engine torch: 2.7.1+cu118 cuda: True
+Accuracy engine ready (Transkun V2).
+```
+
+and the server banner changes from `transkun=no` to `transkun=yes`:
+
+```
+  engines    : transkun=yes bytedance=yes
+  transkun   : C:\…\.venv311\Scripts\transkun.exe
+```
+
+Use it explicitly with `python backend/serve.py --model transkun` (`auto` picks it up
+automatically once it exists). Manual path, if you prefer:
+
+```bat
+py -3.11 -m venv .venv311
+.venv311\Scripts\python.exe -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118
+.venv311\Scripts\python.exe -m pip install transkun
+```
+
+Skip it entirely with `set IVORYPREP_SKIP_TRANSKUN=1`. Point at another install with
+`IVORYPREP_TRANSKUN_EXE=C:\path\to\transkun.exe`.
+
+### Other models worth knowing
+
+| Model | What it buys you | Verdict for this app |
+|---|---|---|
+| **Transkun V2** | best piano note accuracy, GPU | ships now (`.venv311`) |
+| **BS-RoFormer-SW** | much cleaner piano *stem* on dense mixes | `--separator bs_roformer_sw`; 8 GB is tight, may need CPU offload |
+| **YourMT3+** | multi-instrument (hears the whole band, splits by instrument) | strongest idea for gospel, heavy install (its own env + checkpoints) |
+| **Aria-AMT** | newer autoregressive piano model, GitHub-only weights | promising, not on PyPI; would also need its own env |
+| **ByteDance (current)** | zero extra setup, works everywhere | keep as the fallback |
+| **pm2s** | tempo/meter/key (fixes 6/8 vs 4/4) | Colab-only, not pip-installable |
+
+The instruction to keep in mind: **better separation beats better transcription** when the
+mix is dense. If Transkun still sounds like a sketch on this track, BS-RoFormer (or a
+piano-only source) is the next lever, not another model swap.
+
 ### Why a full-band gospel track sounds like nonsense
 
 A solo-piano model (ByteDance, Transkun) is trained on **one piano, no band**. Feed it a

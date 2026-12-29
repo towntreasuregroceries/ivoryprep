@@ -181,7 +181,19 @@ def ensure_tools(work_dir: Path) -> Dict[str, str]:
     else:
         notes['ffmpeg'] = f'system ({shutil.which("ffmpeg")})'
 
-    transkun = shutil.which('transkun')
+    # Transkun may live in its own Python 3.11 env (.venv311) because `ncls` has
+    # no wheels past cp311 on Windows. Ask the pipeline rather than guessing.
+    transkun = None
+    try:
+        import ivoryprep_pipeline as pipeline_mod  # noqa: PLC0415
+
+        transkun = pipeline_mod.transkun_exe()
+        if transkun:
+            engine_scripts = str(Path(transkun).parent)
+            if engine_scripts not in os.environ.get('PATH', ''):
+                os.environ['PATH'] = f"{engine_scripts}{os.pathsep}{os.environ.get('PATH', '')}"
+    except Exception:
+        transkun = shutil.which('transkun')
     notes['transkun'] = transkun or 'missing'
     if transkun is None:
         try:
@@ -200,7 +212,13 @@ def available_engines() -> Dict[str, bool]:
     """Which transcription engines can actually run here."""
     import importlib.util  # noqa: PLC0415
 
-    transkun_ok = shutil.which('transkun') is not None
+    transkun_ok = False
+    try:
+        import ivoryprep_pipeline as pipeline_mod  # noqa: PLC0415
+
+        transkun_ok = pipeline_mod.transkun_exe() is not None
+    except Exception:
+        transkun_ok = shutil.which('transkun') is not None
     if not transkun_ok:
         try:
             transkun_ok = importlib.util.find_spec('transkun') is not None
@@ -230,7 +248,7 @@ def engine_import_error(model: str) -> Optional[str]:
         if model == 'bytedance':
             import piano_transcription_inference  # noqa: F401, PLC0415
         elif model in ('auto', 'hybrid', 'transkun', 'transkun_no_ext'):
-            if shutil.which('transkun') is None:
+            if not available_engines()['transkun']:
                 import transkun  # noqa: F401, PLC0415
         ENGINE_IMPORT_ERROR[model] = ''
         return None
@@ -259,7 +277,7 @@ def missing_tools() -> list[str]:
     missing = []
     if shutil.which('ffmpeg') is None:
         missing.append('ffmpeg')
-    if shutil.which('transkun') is None:
+    if not available_engines()['transkun']:
         missing.append('transkun')
     return missing
 

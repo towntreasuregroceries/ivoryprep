@@ -1,9 +1,15 @@
-# Transkun V2 engine (best piano accuracy).
+# Transkun V2 engine (best piano accuracy) - GPU via your existing CUDA driver.
 #
-# Requires Python 3.11 or 3.12: its 'ncls' dependency ships prebuilt wheels only
-# for those versions. On 3.13+ pip would try to compile ncls and fail with
-# "Microsoft Visual C++ 14.0 or greater is required".
+# Windows wheels for `ncls` stop at CPython 3.11, so this cannot live in a 3.12/3.13
+# venv (pip would try to compile C++ and fail with "Microsoft Visual C++ 14.0 or
+# greater is required"). The launcher therefore builds a dedicated environment:
 #
-# The local server falls back to the ByteDance engine when this is absent, so
-# installing it is optional.
+#   py -3.11 -m venv .venv311
+#   .venv311\Scripts\python.exe -m pip install torch torchaudio ^
+#       --index-url https://download.pytorch.org/whl/cu118
+#   .venv311\Scripts\python.exe -m pip install -r backend\requirements-transkun.txt
+#
+# serve.py and the pipeline find `.venv311\Scripts\transkun.exe` automatically and
+# drive it as a subprocess, so the main venv never imports transkun. The local
+# server falls back to the ByteDance engine when this is absent.
 transkun
