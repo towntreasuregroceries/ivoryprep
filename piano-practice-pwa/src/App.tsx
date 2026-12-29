@@ -285,6 +285,8 @@ export function App() {
   // YouTube immediate transcription state
   const [ytInput, setYtInput] = useState('');
   const [ytError, setYtError] = useState<string | null>(null);
+  // Upload/job failures belong next to the upload button, not in the YouTube strip
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [ytLoading, setYtLoading] = useState(false);
   // Live backend diagnostics (makes a stopped/undeployed Modal app self-evident)
   const [backendHealth, setBackendHealth] = useState<BackendHealth>({ state: 'idle' });
@@ -1317,17 +1319,18 @@ export function App() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    setUploadError(null);
 
     const apiBase = backendUrl.trim().replace(/\/+$/, '');
     if (!apiBase || isWebpageUrl(apiBase)) {
       setShowBackendCfg(true);
-      setYtError('Invalid transcription server URL. Tap Reset in Backend settings.');
+      setUploadError('No usable transcription server URL. Configure it in Backend settings.');
       return;
     }
 
-    setYtError(null);
+    setUploadError(null);
     setYtLoading(true);
-    setTxStatus(`Uploading "${file.name}" to Modal…`);
+    setTxStatus(`Uploading "${file.name}" to your server…`);
     try {
       const form = new FormData();
       form.append('file', file);
@@ -1369,7 +1372,7 @@ export function App() {
       const msg = /^(Failed to fetch|NetworkError|Load failed)/i.test(raw) || err instanceof TypeError
         ? describeBackendFailure(err, apiBase)
         : raw;
-      setYtError(msg);
+      setUploadError(msg);
       showToast(msg);
       void checkBackendHealth();
     } finally {
@@ -2103,6 +2106,15 @@ export function App() {
                 comes back as sheet music with the backing track attached.
               </div>
             )}
+
+            {uploadError ? (
+              <div className="yt-error upload-error">
+                {uploadError}
+                <button type="button" className="mini-btn" onClick={() => setUploadError(null)}>
+                  Dismiss
+                </button>
+              </div>
+            ) : null}
 
             <label className="upload-hero-btn" style={{ cursor: ytLoading ? 'wait' : 'pointer' }}>
               <FileAudio size={20} />

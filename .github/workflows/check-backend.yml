@@ -1,0 +1,50 @@
+name: Check backend pipeline
+
+# The pipeline was extracted out of a Colab notebook, where helpers lived in
+# different cells. That extraction silently dropped slugify(), and every local
+# transcription then failed on the first line of transcribe_to_song_json() —
+# after minutes of stem separation and neural inference. This job makes that
+# class of bug impossible to ship again.
+
+on:
+  push:
+    paths:
+      - 'backend/**'
+      - 'scripts/check_pipeline.py'
+      - 'scripts/sync_pipeline_module.py'
+      - '.github/workflows/check-backend.yml'
+  pull_request:
+    paths:
+      - 'backend/**'
+      - 'scripts/**'
+      - '.github/workflows/check-backend.yml'
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Every global the pipeline uses must be defined
+        run: python scripts/check_pipeline.py
+
+      - name: Byte-compile the backend
+        run: |
+          python -m py_compile \
+            backend/ivoryprep_pipeline.py \
+            backend/serve.py \
+            scripts/check_pipeline.py \
+            scripts/sync_pipeline_module.py
+
+      - name: The sync script must refuse the new loader cell
+        run: |
+          if python scripts/sync_pipeline_module.py; then
+            echo "::error::sync_pipeline_module.py rewrote the module from the notebook loader cell"
+            exit 1
+          fi
+          echo "sync script refused as expected"
