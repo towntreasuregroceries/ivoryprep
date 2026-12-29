@@ -28,6 +28,18 @@ transcription → Server URL → paste → Recheck turns green → upload.**
 
 You can also clear the dead address: tap **Forget** in that panel.
 
+### What runs where
+
+| | Phone | PC |
+|---|---|---|
+| Practise / play / edit / Tony | ✅ browser or installed PWA | ✅ browser |
+| Import a Colab ZIP | ✅ | ✅ |
+| **Run the transcription model** | ❌ (no GPU, model far too big) | ✅ `backend/serve.py` or Colab |
+
+So: the PC transcribes, the phone practises. Start the server on the PC, paste its
+URL into the phone once, and the phone can then upload MP3s all evening. Without
+the server running, the app still does everything except live upload.
+
 ---
 
 ## 1. One-time install (Windows)
@@ -67,6 +79,13 @@ You can also clear the dead address: tap **Forget** in that panel.
 ---
 
 ## 2. Start it
+
+**Easiest: double-click `run_windows.bat`.** It creates a `.venv`, installs
+everything on the first run, warns you about missing ffmpeg/cloudflared or a GPU
+torch can't see, then starts the server (and serves the player too, if `dist/`
+exists). Keep the window open while you practise.
+
+Manual equivalent:
 
 ```powershell
 python backend/serve.py --tunnel
