@@ -25,12 +25,44 @@ import {
   X,
 } from 'lucide-react';
 import { DEMO_REPERTOIRE } from './data/repertoire';
-import type { FingerNumber, Hand, KeyboardRange, SongData, StemMix, ViewMode } from './types/music';
+import type {
+  FingerNumber,
+  Hand,
+  KeyboardRange,
+  NoteEvent,
+  SongData,
+  StemMix,
+  ViewMode,
+} from './types/music';
 import { audioEngine } from './music/audioEngine';
 import { stemPlayer, type StemSlot } from './music/stemAudioPlayer';
 import { parseMidiFile } from './music/midiParser';
 import { computeSongFingerings } from './music/fingering';
+import { useSongHistory } from './music/useSongHistory';
+import {
+  applyAnniePlan,
+  parseAnnieLocally,
+  requestAnniePlan,
+  type AnniePlan,
+} from './music/annie';
+import { SongLibraryRail } from './components/SongLibraryRail';
+import { ScoreInspector } from './components/ScoreInspector';
+import {
+  arrangeNotes,
+  deleteNotes,
+  moveNotes,
+  quantizeNotes,
+  resizeNotes,
+  setHand,
+  withNotes,
+} from './music/editOps';
 import { beatToSec, noteStartSec, secToBeat } from './music/timing';
+import {
+  buildEffectiveSong,
+  effectiveBeatScale,
+  type MeterOption,
+  type TempoOctave,
+} from './music/songView';
 import {
   ALL_KEY_PCS,
   formatChordSymbol,
@@ -65,6 +97,10 @@ const DEFAULT_MIX: StemMix = {
 
 const BACKEND_URL_KEY = 'ivoryprep_backend_url_v2';
 const DEFAULT_BACKEND_URL = 'https://towntreasuregroceries--ivoryprep-transcriber-fastapi-app.us-east.modal.run';
+const BACKEND_ACTIONS_URL =
+  'https://github.com/towntreasuregroceries/ivoryprep/actions/workflows/deploy-modal.yml';
+const COLAB_URL =
+  'https://colab.research.google.com/github/towntreasuregroceries/ivoryprep/blob/main/IvoryPrep_0Bob_Pipeline.ipynb';
 
 function isWebpageUrl(url: string): boolean {
   const low = url.toLowerCase();
@@ -120,9 +156,47 @@ function parseYouTubeLink(raw: string): { kind: 'video' | 'playlist'; refId: str
   return null;
 }
 
+type BackendState = 'idle' | 'checking' | 'ok' | 'http-error' | 'unreachable';
+
+interface BackendHealth {
+  state: BackendState;
+  version?: number;
+  code?: number;
+  detail?: string;
+  checkedAt?: number;
+}
+
+/** Human-readable diagnosis for a failed backend call (fetch vs HTTP). */
+function describeBackendFailure(err: unknown, apiBase: string, code?: number): string {
+  if (code === 404) {
+    return `Transcription server returned 404 — the Modal app is not deployed or has stopped. Redeploy it from GitHub → Actions → "Deploy Modal Backend" → Run workflow, or use the Colab notebook (Copy URL for Colab).`;
+  }
+  if (code === 429) {
+    return `Transcription server is rate-limited (HTTP 429). Wait a minute and retry, or use Colab.`;
+  }
+  if (code && code >= 500) {
+    return `Transcription server failed (HTTP ${code}). This is a backend error, not your audio — retry, or use Colab.`;
+  }
+  if (err instanceof TypeError) {
+    return `Couldn't reach ${apiBase} from this device (network/CORS). The Modal app may be stopped or blocked on this connection — check the backend status, redeploy from GitHub Actions, or use Colab.`;
+  }
+  return err instanceof Error ? err.message : 'Transcription failed.';
+}
+
 export function App() {
-  const [songs, setSongs] = useState<SongData[]>(DEMO_REPERTOIRE);
+  // Song library with full undo/redo (every note edit is undoable)
+  const history = useSongHistory(DEMO_REPERTOIRE);
+  const songs = history.songs;
   const [activeSongId, setActiveSongId] = useState<string>(DEMO_REPERTOIRE[0].id);
+  const songsRef = useRef(songs);
+  songsRef.current = songs;
+  const commitSongs = history.commit;
+  const setSongs = useCallback(
+    (next: SongData[] | ((prev: SongData[]) => SongData[])) => {
+      commitSongs(typeof next === 'function' ? next(songsRef.current) : next);
+    },
+    [commitSongs]
+  );
   const song = useMemo(
     () => songs.find((s) => s.id === activeSongId) ?? songs[0],
     [songs, activeSongId]
@@ -131,15 +205,51 @@ export function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentBeat, setCurrentBeat] = useState(0);
   const [tempoScale, setTempoScale] = useState(1.0);
+  // Tempo-octave safety valve: ×0.5 / ×2 correct 2x/0.5x auto-tempo errors
+  // (e.g. 136 BPM detected when the true tempo is 71) without re-transcribing.
+  const [tempoOctave, setTempoOctave] = useState<TempoOctave>(1);
+  // Meter override: re-groups bar lines & re-quantizes the beat grid in TS.
+  const [meterOverride, setMeterOverride] = useState<MeterOption>('auto');
+  // RAW MIDI ⇄ Arranged (Songscription's "Arranged by" switch): arranged is a
+  // non-destructive playability pass rendered on top of the raw transcription.
+  const [arrangement, setArrangement] = useState<'raw' | 'arranged'>('raw');
+  const [arrangeLevel, setArrangeLevel] = useState<1 | 2 | 3>(1);
+  // Score editing: click notes to select, then edit; all edits are undoable.
+  const [editMode, setEditMode] = useState(false);
+  const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set());
+  const [editedSongIds, setEditedSongIds] = useState<Set<string>>(new Set());
+  // Annie (natural-language edits)
+  const [annieValue, setAnnieValue] = useState('');
+  const [annieBusy, setAnnieBusy] = useState(false);
+  const [annieStatus, setAnnieStatus] = useState<string | null>(null);
   const [transpose, setTranspose] = useState(0);
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('song-plus-piano');
   const [keyboardRange, setKeyboardRange] = useState<KeyboardRange>('fit');
   const [loopEnabled, setLoopEnabled] = useState(false);
-  const [loopStartBeat, setLoopStartBeat] = useState(0);
-  const [loopEndBeat, setLoopEndBeat] = useState(8);
+  // Loop A/B bounds are stored in exact audio seconds so they stay correct when
+  // the tempo-octave / meter overrides change the beat domain.
+  const [loopStartSec, setLoopStartSec] = useState(0);
+  const [loopEndSec, setLoopEndSec] = useState(0);
   const [showFingerings, setShowFingerings] = useState(true);
   const [mix, setMix] = useState<StemMix>(DEFAULT_MIX);
+
+  // Effective song: applies the tempo-octave (×0.5/×2) and meter-override safety
+  // valves. All rendering, scheduling, and the metronome read this so bar lines,
+  // beats, and BPM re-group instantly without re-transcribing. Exact audio seconds
+  // on notes are preserved, so playback never drifts from original.mp3.
+  // Arranged view (non-destructive): the raw transcription is always kept, the
+  // playability pass only changes what is rendered/played.
+  const displaySong = useMemo(
+    () =>
+      arrangement === 'arranged' ? withNotes(song, arrangeNotes(song.notes, arrangeLevel)) : song,
+    [song, arrangement, arrangeLevel]
+  );
+
+  const viewSong = useMemo(
+    () => buildEffectiveSong(displaySong, { tempoOctave, meter: meterOverride }),
+    [displaySong, tempoOctave, meterOverride]
+  );
 
   const [showMixer, setShowMixer] = useState(false);
   const [showSetlist, setShowSetlist] = useState(false);
@@ -159,6 +269,8 @@ export function App() {
   const [ytInput, setYtInput] = useState('');
   const [ytError, setYtError] = useState<string | null>(null);
   const [ytLoading, setYtLoading] = useState(false);
+  // Live backend diagnostics (makes a stopped/undeployed Modal app self-evident)
+  const [backendHealth, setBackendHealth] = useState<BackendHealth>({ state: 'idle' });
   const [backendUrl, setBackendUrl] = useState<string>(() => {
     try {
       const saved = (localStorage.getItem(BACKEND_URL_KEY) ?? '').trim();
@@ -178,6 +290,57 @@ export function App() {
       // Ignore storage error
     }
   }, [backendUrl]);
+
+  const checkBackendHealth = useCallback(async (): Promise<BackendHealth> => {
+    const apiBase = backendUrl.trim().replace(/\/+$/, '');
+    if (!apiBase || isWebpageUrl(apiBase)) {
+      const bad: BackendHealth = { state: 'unreachable', detail: 'No API server URL set.', checkedAt: Date.now() };
+      setBackendHealth(bad);
+      return bad;
+    }
+    setBackendHealth((prev) => ({ ...prev, state: 'checking' }));
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch(`${apiBase}/health`, { signal: controller.signal });
+      if (!res.ok) {
+        const bad: BackendHealth = {
+          state: 'http-error',
+          code: res.status,
+          detail:
+            res.status === 404
+              ? 'Modal app not deployed/stopped (404)'
+              : `Server responded HTTP ${res.status}`,
+          checkedAt: Date.now(),
+        };
+        setBackendHealth(bad);
+        return bad;
+      }
+      const body = (await res.json()) as { version?: number; ok?: boolean };
+      const good: BackendHealth = {
+        state: 'ok',
+        version: typeof body.version === 'number' ? body.version : undefined,
+        checkedAt: Date.now(),
+      };
+      setBackendHealth(good);
+      return good;
+    } catch {
+      const bad: BackendHealth = {
+        state: 'unreachable',
+        detail: 'Cannot reach the server from this device',
+        checkedAt: Date.now(),
+      };
+      setBackendHealth(bad);
+      return bad;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }, [backendUrl]);
+
+  // Probe the backend once on load and whenever the URL changes
+  useEffect(() => {
+    void checkBackendHealth();
+  }, [checkBackendHealth]);
 
   const parsedYt = useMemo(() => parseYouTubeLink(ytInput), [ytInput]);
   const isDefaultModalBackend = backendUrl.trim().replace(/\/+$/, '') === DEFAULT_BACKEND_URL;
@@ -205,10 +368,43 @@ export function App() {
   const transposeRef = useRef(transpose);
   transposeRef.current = transpose;
   const tempoScaleRef = useRef(tempoScale);
-  const songRef = useRef(song);
-  songRef.current = song;
-  const loopRef = useRef({ enabled: loopEnabled, start: loopStartBeat, end: loopEndBeat });
-  loopRef.current = { enabled: loopEnabled, start: loopStartBeat, end: loopEndBeat };
+  const songRef = useRef(viewSong);
+  songRef.current = viewSong;
+  const loopRef = useRef({ enabled: loopEnabled, startSec: loopStartSec, endSec: loopEndSec });
+  loopRef.current = { enabled: loopEnabled, startSec: loopStartSec, endSec: loopEndSec };
+
+  // Keep the playhead locked to WALL-CLOCK time when the beat domain changes
+  // (×0.5 / ×2 tempo-octave or a meter override). Without this, beat 120 would
+  // jump to the middle of the song after a tempo-octave switch. Both view domains
+  // share the same audio timeline, so a pure ratio converts between them.
+  const prevBeatScaleRef = useRef({
+    songId: song.id,
+    scale: effectiveBeatScale(song, { tempoOctave, meter: meterOverride }),
+  });
+  useEffect(() => {
+    const scale = effectiveBeatScale(song, { tempoOctave, meter: meterOverride });
+    const prev = prevBeatScaleRef.current;
+    if (prev.songId === song.id && prev.scale === scale) return;
+    prevBeatScaleRef.current = { songId: song.id, scale };
+    if (prev.songId !== song.id || prev.scale <= 0) return;
+    const nextBeat = beatRef.current * (scale / prev.scale);
+    beatRef.current = nextBeat;
+    setCurrentBeat(nextBeat);
+  }, [song, tempoOctave, meterOverride]);
+
+  // New song loaded -> clear transcription-derived overrides and loop bounds
+  const activeSongIdRef = useRef(activeSongId);
+  useEffect(() => {
+    if (activeSongIdRef.current === activeSongId) return;
+    activeSongIdRef.current = activeSongId;
+    setTempoOctave(1);
+    setMeterOverride('auto');
+    setLoopEnabled(false);
+    beatRef.current = 0;
+    setCurrentBeat(0);
+    setSelectedNoteIds(new Set());
+    setArrangement('raw');
+  }, [activeSongId]);
 
   // Audio-clock anchor for Piano Only mode (or when no real audio stem is attached)
   const localClockRef = useRef({ startSongSec: 0, startCtxTime: 0 });
@@ -223,10 +419,10 @@ export function App() {
 
   // Precompute sorted playback notes with crisp CC64 sustain handling (no double-extension)
   const playbackNotes = useMemo(() => {
-    const rawPedals = [...(song.pedalEvents ?? [])].sort((a, b) => a.startBeat - b.startBeat);
+    const rawPedals = [...(viewSong.pedalEvents ?? [])].sort((a, b) => a.startBeat - b.startBeat);
     const mergedPedals: Array<{ startBeat: number; endBeat: number }> = [];
     // Only debounce sensor glitches (<= 15ms) so rapid syncopated re-pedals stay clean
-    const bridgeGapBeats = (0.015 * song.bpm) / 60;
+    const bridgeGapBeats = (0.015 * viewSong.bpm) / 60;
     for (const p of rawPedals) {
       if (p.endBeat <= p.startBeat + 0.015) continue;
       if (mergedPedals.length > 0 && p.startBeat - mergedPedals[mergedPedals.length - 1].endBeat <= bridgeGapBeats) {
@@ -239,7 +435,7 @@ export function App() {
       }
     }
 
-    const sorted = [...song.notes]
+    const sorted = [...viewSong.notes]
       .sort((a, b) => a.startBeat - b.startBeat || a.pitch - b.pitch)
       .map((n) => ({
         note: n,
@@ -248,9 +444,9 @@ export function App() {
       }));
 
     // Only extend via CC64 when the source model has NOT already pedal-extended note offsets
-    const alreadyExtended = Boolean(song.pedalExtended);
-    const catchBeats = (0.025 * song.bpm) / 60;
-    const maxSustainBeats = (12.0 * song.bpm) / 60;
+    const alreadyExtended = Boolean(viewSong.pedalExtended);
+    const catchBeats = (0.025 * viewSong.bpm) / 60;
+    const maxSustainBeats = (12.0 * viewSong.bpm) / 60;
     const byPitch = new Map<number, typeof sorted>();
     for (const entry of sorted) {
       const list = byPitch.get(entry.note.pitch) ?? [];
@@ -278,7 +474,7 @@ export function App() {
         // Stop sustain cleanly just before the same pitch is struck again
         if (i + 1 < list.length) {
           const nextStart = list[i + 1].note.startBeat;
-          const guard = (0.015 * song.bpm) / 60;
+          const guard = (0.015 * viewSong.bpm) / 60;
           if (susEnd > nextStart - guard) {
             susEnd = Math.max(keyEndBeat, nextStart - guard);
           }
@@ -289,14 +485,14 @@ export function App() {
     }
 
     return sorted;
-  }, [song.notes, song.pedalEvents, song.pedalExtended, song.bpm]);
+  }, [viewSong.notes, viewSong.pedalEvents, viewSong.pedalExtended, viewSong.bpm]);
 
   const playbackNotesRef = useRef(playbackNotes);
   playbackNotesRef.current = playbackNotes;
 
   const sortedChords = useMemo(
-    () => [...song.chords].sort((a, b) => a.startBeat - b.startBeat),
-    [song.chords]
+    () => [...viewSong.chords].sort((a, b) => a.startBeat - b.startBeat),
+    [viewSong.chords]
   );
   const sortedChordsRef = useRef(sortedChords);
   sortedChordsRef.current = sortedChords;
@@ -404,8 +600,10 @@ export function App() {
       setStemNames({ piano: null, band: null });
     }
     setCurrentBeat(0);
-    setLoopStartBeat(0);
-    setLoopEndBeat(Math.min(song.totalBeats, getBeatsPerBar(song.timeSignature) * 2));
+    setLoopStartSec(0);
+    setLoopEndSec(
+      beatToSec(Math.min(song.totalBeats, getBeatsPerBar(song.timeSignature) * 2), song)
+    );
     localClockRef.current = { startSongSec: 0, startCtxTime: 0 };
     resetSchedCursors(0);
   }, [activeSongId, song.totalBeats, song.timeSignature, resetSchedCursors]);
@@ -478,13 +676,14 @@ export function App() {
 
       // Loop & end-of-song handling
       const lp = loopRef.current;
-      if (lp.enabled && lp.end > lp.start + 0.5 && nowBeat >= lp.end) {
-        const loopSec = beatToSec(lp.start, curSong);
+      if (lp.enabled && lp.endSec > lp.startSec + 0.25 && nowSongSec >= lp.endSec) {
+        const loopSec = lp.startSec;
+        const loopBeat = secToBeat(loopSec, curSong);
         audioEngine.stopAllVoices();
-        resetSchedCursors(lp.start);
+        resetSchedCursors(loopBeat);
         anchorLocalClock(loopSec);
         if (useStemClock) stemPlayer.seek(loopSec);
-        beatRef.current = lp.start;
+        beatRef.current = loopBeat;
         return;
       }
       if (nowBeat >= curSong.totalBeats) {
@@ -628,8 +827,8 @@ export function App() {
   const preferFlats = keyPreferFlats(targetKeyPc, song.keyMinor);
 
   const bounds = useMemo(
-    () => resolveKeyboardBounds(keyboardRange, song.notes, transpose),
-    [keyboardRange, song.notes, transpose]
+    () => resolveKeyboardBounds(keyboardRange, viewSong.notes, transpose),
+    [keyboardRange, viewSong.notes, transpose]
   );
   const keyLayouts = useMemo(
     () => buildKeyLayouts(bounds.minMidi, bounds.maxMidi),
@@ -637,14 +836,14 @@ export function App() {
   );
 
   const fingerByNoteId = useMemo(
-    () => computeSongFingerings(song.notes, transpose),
-    [song.notes, transpose]
+    () => computeSongFingerings(viewSong.notes, transpose, 60 / viewSong.bpm),
+    [viewSong.notes, viewSong.bpm, transpose]
   );
 
   const { activeHandsByMidi, activeFingersByMidi } = useMemo(() => {
     const hands = new Map<number, Hand>();
     const fingers = new Map<number, FingerNumber>();
-    for (const note of song.notes) {
+    for (const note of viewSong.notes) {
       if (currentBeat >= note.startBeat && currentBeat < note.startBeat + note.durationBeats) {
         const midi = note.pitch + transpose;
         hands.set(midi, note.hand);
@@ -653,15 +852,190 @@ export function App() {
       }
     }
     return { activeHandsByMidi: hands, activeFingersByMidi: fingers };
-  }, [song.notes, currentBeat, transpose, fingerByNoteId]);
+  }, [viewSong.notes, currentBeat, transpose, fingerByNoteId]);
 
   const activeChord = useMemo(() => {
     return (
-      song.chords.find(
+      viewSong.chords.find(
         (c) => currentBeat >= c.startBeat && currentBeat < c.startBeat + c.durationBeats
-      ) ?? song.chords[0]
+      ) ?? viewSong.chords[0]
     );
-  }, [song.chords, currentBeat]);
+  }, [viewSong.chords, currentBeat]);
+
+  // ---------------------------------------------------------------------------
+  // Score editing (Songscription-style "change any note") + undo/redo
+  // ---------------------------------------------------------------------------
+  const applyNoteEdit = useCallback(
+    (mutator: (notes: NoteEvent[]) => NoteEvent[]) => {
+      history.commitSong(activeSongId, (s) => {
+        const nextNotes = mutator(s.notes);
+        return nextNotes === s.notes ? s : withNotes(s, nextNotes);
+      });
+      setEditedSongIds((prev) => (prev.has(activeSongId) ? prev : new Set(prev).add(activeSongId)));
+    },
+    [history, activeSongId]
+  );
+
+  const handleSelectNotes = useCallback((ids: string[], additive: boolean) => {
+    setSelectedNoteIds((prev) => {
+      if (ids.length === 0) return prev.size === 0 ? prev : new Set<string>();
+      if (!additive) return new Set(ids);
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const nudgeSelection = useCallback(
+    (dSemitones: number, dBeats: number) => {
+      if (selectedNoteIds.size === 0) return;
+      applyNoteEdit((notes) => moveNotes(notes, selectedNoteIds, { dSemitones, dBeats }));
+    },
+    [applyNoteEdit, selectedNoteIds]
+  );
+
+  const deleteSelection = useCallback(() => {
+    if (selectedNoteIds.size === 0) return;
+    applyNoteEdit((notes) => deleteNotes(notes, selectedNoteIds));
+    setSelectedNoteIds(new Set());
+    showToast('Deleted selected notes');
+  }, [applyNoteEdit, selectedNoteIds, showToast]);
+
+  const changeSelectionHand = useCallback(
+    (hand: Hand) => {
+      if (selectedNoteIds.size === 0) return;
+      applyNoteEdit((notes) => setHand(notes, selectedNoteIds, hand));
+    },
+    [applyNoteEdit, selectedNoteIds]
+  );
+
+  const resizeSelection = useCallback(
+    (dBeats: number) => {
+      if (selectedNoteIds.size === 0) return;
+      applyNoteEdit((notes) => resizeNotes(notes, selectedNoteIds, dBeats));
+    },
+    [applyNoteEdit, selectedNoteIds]
+  );
+
+  const quantizeSelection = useCallback(
+    (gridBeats: number) => {
+      if (selectedNoteIds.size === 0) return;
+      applyNoteEdit((notes) => quantizeNotes(notes, selectedNoteIds, gridBeats));
+      showToast(`Quantized to 1/${Math.round(4 / Math.max(0.0625, gridBeats))} note grid`);
+    },
+    [applyNoteEdit, selectedNoteIds, showToast]
+  );
+
+  const selectedNotes = useMemo(
+    () => viewSong.notes.filter((n) => selectedNoteIds.has(n.id)),
+    [viewSong.notes, selectedNoteIds]
+  );
+
+  // Editing shortcuts: arrows = pitch/time, Delete = remove, Ctrl/Cmd+Z = undo
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const mod = e.metaKey || e.ctrlKey;
+
+      if (mod && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) history.redo();
+        else history.undo();
+        return;
+      }
+      if (!editMode) return;
+      const step = e.shiftKey ? 0.25 : 1;
+      if (selectedNoteIds.size === 0) return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        deleteSelection();
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        // Shift = move in time, plain = transpose by a semitone
+        e.preventDefault();
+        if (e.altKey) {
+          nudgeSelection(0, e.key === 'ArrowUp' ? -step : step);
+        } else {
+          nudgeSelection(e.key === 'ArrowUp' ? 1 : -1, 0);
+        }
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const d = e.key === 'ArrowRight' ? (e.altKey ? 1 : 0.25) : e.altKey ? -1 : -0.25;
+        nudgeSelection(0, d);
+      } else if (e.key === '[' || e.key === ']') {
+        e.preventDefault();
+        resizeSelection(e.key === ']' ? 0.25 : -0.25);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    editMode,
+    selectedNoteIds,
+    deleteSelection,
+    nudgeSelection,
+    resizeSelection,
+    history,
+  ]);
+
+  const handleAnnieSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const instruction = annieValue.trim();
+    if (!instruction) return;
+    setAnnieBusy(true);
+    setAnnieStatus(null);
+    const selectionIds = Array.from(selectedNoteIds);
+    try {
+      let plan: AnniePlan | null = null;
+      let engine: 'gemini' | 'local' = 'gemini';
+      let remoteError: unknown = null;
+      try {
+        plan = await requestAnniePlan(backendUrl, { instruction, song, selectedIds: selectionIds });
+      } catch (err) {
+        remoteError = err;
+        plan = parseAnnieLocally(instruction);
+        engine = 'local';
+      }
+      if (!plan) {
+        throw remoteError instanceof Error
+          ? remoteError
+          : new Error(
+              'I could not turn that into an edit. Try "transpose up 2", "delete bar 8", "left hand", or "quantize to 1/16".'
+            );
+      }
+      const result = applyAnniePlan(song, plan, selectionIds);
+      history.commitSong(activeSongId, () => result.song);
+      setEditedSongIds((prev) => new Set(prev).add(activeSongId));
+      setAnnieStatus(
+        `${plan.explanation || result.applied.join(' · ') || 'Applied'}${engine === 'local' ? ' · local rules' : ''}`
+      );
+      setAnnieValue('');
+    } catch (err) {
+      setAnnieStatus(err instanceof Error ? err.message : 'Annie could not apply that.');
+    } finally {
+      setAnnieBusy(false);
+    }
+  };
+
+  const handleRemoveSong = (id: string) => {
+    if (songs.length <= 1) return;
+    setSongs((prev) => prev.filter((s) => s.id !== id));
+    if (id === activeSongId) {
+      const remaining = songs.filter((s) => s.id !== id);
+      if (remaining.length > 0) setActiveSongId(remaining[0].id);
+    }
+  };
+
+  const selectedSummary = useMemo(() => {
+    if (selectedNotes.length === 0) return null;
+    const pitches = [...new Set(selectedNotes.map((n) => n.pitch))].sort((a, b) => a - b);
+    const hands = new Set(selectedNotes.map((n) => n.hand));
+    const handLabel = hands.size === 1 ? (hands.has('L') ? 'left hand' : 'right hand') : 'both hands';
+    return `${handLabel} · ${pitches.length} pitch${pitches.length === 1 ? '' : 'es'}`;
+  }, [selectedNotes]);
 
   const handleImportGigPackOrMidi = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -838,9 +1212,14 @@ export function App() {
         const contentType = startRes.headers.get('content-type') ?? '';
         if (contentType.includes('application/json')) {
           const errJson = (await startRes.json()) as { detail?: string; error?: string };
-          throw new Error(errJson.detail || errJson.error || `Server error (HTTP ${startRes.status}).`);
+          const serverMsg = errJson.detail || errJson.error;
+          throw new Error(
+            startRes.status === 404
+              ? describeBackendFailure(null, apiBase, 404)
+              : serverMsg || describeBackendFailure(null, apiBase, startRes.status)
+          );
         }
-        throw new Error(`Transcription server returned HTTP ${startRes.status}.`);
+        throw new Error(describeBackendFailure(null, apiBase, startRes.status));
       }
       const { jobId } = (await startRes.json()) as { jobId: string };
       if (!jobId) {
@@ -858,9 +1237,13 @@ export function App() {
 
       await pollTranscriptionJob(apiBase, jobId, modeLabel, file.name, file.name);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to transcribe audio file.';
+      const raw = err instanceof Error ? err.message : 'Failed to transcribe audio file.';
+      const msg = /^(Failed to fetch|NetworkError|Load failed)/i.test(raw) || err instanceof TypeError
+        ? describeBackendFailure(err, apiBase)
+        : raw;
       setYtError(msg);
       showToast(msg);
+      void checkBackendHealth();
     } finally {
       setYtLoading(false);
       setTxStatus(null);
@@ -903,11 +1286,25 @@ export function App() {
         if (startRes.status === 405) {
           throw new Error('This server URL rejected the request (HTTP 405). Make sure it is a live IvoryPrep API endpoint, not a webpage link.');
         }
+        setBackendHealth({
+          state: startRes.status === 404 ? 'http-error' : backendHealth.state,
+          code: startRes.status,
+          detail:
+            startRes.status === 404
+              ? 'Modal app not deployed/stopped (404)'
+              : `Server responded HTTP ${startRes.status}`,
+          checkedAt: Date.now(),
+        });
         if (contentType.includes('application/json')) {
           const errJson = (await startRes.json()) as { detail?: string; error?: string };
-          throw new Error(errJson.detail || errJson.error || `Server error (HTTP ${startRes.status}).`);
+          const serverMsg = errJson.detail || errJson.error;
+          throw new Error(
+            startRes.status === 404
+              ? describeBackendFailure(null, apiBase, 404)
+              : serverMsg || describeBackendFailure(null, apiBase, startRes.status)
+          );
         }
-        throw new Error(`Server returned HTTP ${startRes.status}. Double-check that your transcription server is running.`);
+        throw new Error(describeBackendFailure(null, apiBase, startRes.status));
       }
       const { jobId } = (await startRes.json()) as { jobId: string };
       if (!jobId) {
@@ -926,8 +1323,14 @@ export function App() {
       await pollTranscriptionJob(apiBase, jobId, modeLabel, parsed.refId, 'YouTube');
       setYtInput('');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not reach the transcription server.';
-      setYtError(msg.includes('<html') ? 'Invalid server response (received a webpage instead of JSON API).' : msg);
+      const raw = err instanceof Error ? err.message : String(err);
+      const msg = raw.includes('<html')
+        ? 'Invalid server response (received a webpage instead of JSON API).'
+        : /^(Failed to fetch|NetworkError|Load failed)/i.test(raw) || err instanceof TypeError
+          ? describeBackendFailure(err, apiBase)
+          : raw;
+      setYtError(msg);
+      void checkBackendHealth();
     } finally {
       setYtLoading(false);
       setTxStatus(null);
@@ -950,6 +1353,20 @@ export function App() {
 
   return (
     <div className="app-shell">
+      {/* Left rail: song library (Songscription-style) */}
+      <SongLibraryRail
+        songs={songs}
+        activeSongId={activeSongId}
+        onSelect={(id) => {
+          setActiveSongId(id);
+          setShowSetlist(false);
+        }}
+        onNewImport={() => setShowSetlist(true)}
+        onRemove={handleRemoveSong}
+        hasAudio={(id) => songAudioBuffersRef.current.has(id)}
+        hasEdit={(id) => editedSongIds.has(id)}
+      />
+
       {/* Top Bar */}
       <header className="top-bar">
         <div className="brand-group">
@@ -1036,15 +1453,17 @@ export function App() {
         {(viewMode === 'split' || viewMode === 'sheet') && (
           <section className={`sheet-pane ${viewMode === 'sheet' ? 'full' : ''}`}>
             <SheetMusicView
-              song={song}
+              song={viewSong}
               currentBeat={currentBeat}
               transposeSemitones={transpose}
               loopEnabled={loopEnabled}
-              loopStartBeat={loopStartBeat}
-              loopEndBeat={loopEndBeat}
+              loopStartBeat={secToBeat(loopStartSec, viewSong)}
+              loopEndBeat={secToBeat(loopEndSec, viewSong)}
               muteLH={mix.muteLH}
               muteRH={mix.muteRH}
               onSeekBeat={seekBeat}
+              selectedNoteIds={selectedNoteIds}
+              onSelectNotes={handleSelectNotes}
             />
           </section>
         )}
@@ -1052,7 +1471,7 @@ export function App() {
         {(viewMode === 'split' || viewMode === 'roll') && (
           <section className={`roll-pane ${viewMode === 'roll' ? 'full' : ''}`}>
             <PianoRollCanvas
-              song={song}
+              song={viewSong}
               currentBeat={currentBeat}
               transposeSemitones={transpose}
               keyLayouts={keyLayouts}
@@ -1061,6 +1480,10 @@ export function App() {
               fingerByNoteId={fingerByNoteId}
               showFingerings={showFingerings}
               onScrubBeat={seekBeat}
+              editMode={editMode}
+              selectedNoteIds={selectedNoteIds}
+              onSelectNotes={handleSelectNotes}
+              onNudgeSelection={nudgeSelection}
             />
           </section>
         )}
@@ -1171,7 +1594,11 @@ export function App() {
 
         {/* Tempo Control */}
         <div className="control-pill tempo-pill">
-          <span className="pill-label">{Math.round(song.bpm * tempoScale)} BPM</span>
+          <span className="pill-label">
+            {viewSong.timeSignature[1] === 8 && viewSong.timeSignature[0] % 3 === 0 ? '♩. ' : ''}
+            {Math.round(viewSong.bpm * tempoScale)} BPM
+            {tempoOctave !== 1 && <em className="pill-sub">{tempoOctave === 0.5 ? '½×' : '2×'}</em>}
+          </span>
           <input
             type="range"
             min={0.4}
@@ -1207,14 +1634,18 @@ export function App() {
               <button
                 type="button"
                 className="mini-btn"
-                onClick={() => setLoopStartBeat(Math.floor(currentBeat))}
+                onClick={() => setLoopStartSec(beatToSec(currentBeat, viewSong))}
               >
                 Set A
               </button>
               <button
                 type="button"
                 className="mini-btn"
-                onClick={() => setLoopEndBeat(Math.max(loopStartBeat + 1, Math.ceil(currentBeat)))}
+                onClick={() => {
+                  const endSec = beatToSec(Math.ceil(currentBeat), viewSong);
+                  const minSec = loopStartSec + Math.max(0.3, 60 / Math.max(1, viewSong.bpm));
+                  setLoopEndSec(Math.max(minSec, endSec));
+                }}
               >
                 Set B
               </button>
@@ -1234,6 +1665,49 @@ export function App() {
           </div>
         </div>
       </footer>
+
+      {/* Right inspector: arrangement, editing, Annie, tempo & meter */}
+      <ScoreInspector
+        arrangement={arrangement}
+        onArrangement={(next) => {
+          setArrangement(next);
+          setSelectedNoteIds(new Set());
+        }}
+        arrangeLevel={arrangeLevel}
+        onArrangeLevel={setArrangeLevel}
+        rawNoteCount={song.notes.length}
+        arrangedNoteCount={Math.max(0, viewSong.notes.length)}
+        editMode={editMode}
+        onEditMode={(next) => {
+          setEditMode(next);
+          if (next) setArrangement('raw');
+          if (!next) setSelectedNoteIds(new Set());
+        }}
+        selectedCount={selectedNoteIds.size}
+        selectedSummary={selectedSummary}
+        onNudge={nudgeSelection}
+        onResize={resizeSelection}
+        onHand={changeSelectionHand}
+        onQuantize={quantizeSelection}
+        onDeleteSelection={deleteSelection}
+        canUndo={history.canUndo}
+        canRedo={history.canRedo}
+        onUndo={history.undo}
+        onRedo={history.redo}
+        tempoOctave={tempoOctave}
+        onTempoOctave={setTempoOctave}
+        meterOverride={meterOverride}
+        onMeter={setMeterOverride}
+        detectedBpm={song.bpm}
+        effectiveBpm={viewSong.bpm}
+        timeSignature={viewSong.timeSignature}
+        barCount={Math.max(1, Math.ceil(viewSong.totalBeats / getBeatsPerBar(viewSong.timeSignature)))}
+        annieValue={annieValue}
+        onAnnieValue={setAnnieValue}
+        onAnnieSubmit={handleAnnieSubmit}
+        annieBusy={annieBusy}
+        annieStatus={annieStatus}
+      />
 
       {/* Stem Mixer Popover */}
       {showMixer && (
@@ -1444,6 +1918,41 @@ export function App() {
                 <Settings2 size={12} /> {backendUrl && !backendUrl.includes('colab.research') && !backendUrl.includes('github.com') ? 'Server Set' : 'Backend'}
               </button>
             </div>
+
+            {/* Live backend health: a stopped/undeployed Modal app is the #1
+                cause of "HTTP 404" and "Failed to fetch" here, so say it plainly. */}
+            <div className={`backend-status ${backendHealth.state}`}>
+              <span className="backend-status-dot" />
+              <span className="backend-status-text">
+                {backendHealth.state === 'checking'
+                  ? 'Checking transcription server…'
+                  : backendHealth.state === 'ok'
+                    ? `Transcription server online${backendHealth.version ? ` · v${backendHealth.version}` : ''}`
+                    : backendHealth.state === 'http-error'
+                      ? `${backendHealth.detail ?? 'Server error'} — redeploy needed`
+                      : backendHealth.state === 'unreachable'
+                        ? (backendHealth.detail ?? 'Cannot reach the transcription server')
+                        : 'Transcription server not checked yet'}
+              </span>
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => void checkBackendHealth()}
+                disabled={backendHealth.state === 'checking'}
+              >
+                Recheck
+              </button>
+            </div>
+            {backendHealth.state === 'http-error' || backendHealth.state === 'unreachable' ? (
+              <div className="backend-fix-row">
+                <a className="copy-btn" href={BACKEND_ACTIONS_URL} target="_blank" rel="noreferrer">
+                  <ExternalLink size={12} /> Redeploy backend
+                </a>
+                <a className="copy-btn" href={COLAB_URL} target="_blank" rel="noreferrer">
+                  <ExternalLink size={12} /> Open Colab
+                </a>
+              </div>
+            ) : null}
 
             {isDefaultModalBackend && (
               <div className="yt-cloud-note">

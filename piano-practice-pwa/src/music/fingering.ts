@@ -266,19 +266,11 @@ function buildCandidates(cluster: NoteCluster, hand: Hand): FingerNumber[][] {
   const n = cluster.pitches.length;
   if (n <= 0) return [];
 
-  let base: FingerNumber[][];
-  if (n <= 5) {
-    base = COMBOS[n].map((combo) => (hand === 'R' ? combo : [...combo].reverse()));
-  } else {
-    // Distribute 6+ notes monotonically across all 5 fingers
-    const spread: FingerNumber[] = [];
-    for (let i = 0; i < n; i++) {
-      const idx = Math.round((i / Math.max(1, n - 1)) * 4);
-      const f = (hand === 'R' ? idx + 1 : 5 - idx) as FingerNumber;
-      spread.push(f);
-    }
-    base = [spread];
-  }
+  // Clusters are capped at 5 pitches by clusterHandNotes, so every candidate is a
+  // strictly-unique 1..5 combination (never two labels on one chord).
+  const base: FingerNumber[][] = COMBOS[n].map((combo) =>
+    hand === 'R' ? combo : [...combo].reverse()
+  );
 
   // Honor explicit finger overrides if present on imported notes
   const hasFixed = cluster.fixedFingerByPitch.some((f) => f !== undefined);
@@ -294,24 +286,44 @@ function buildCandidates(cluster: NoteCluster, hand: Hand): FingerNumber[][] {
   ];
 }
 
-function clusterHandNotes(notes: NoteEvent[], transposeSemitones: number): NoteCluster[] {
+/**
+ * Groups notes into simultaneous chord clusters using a FIXED ±30 ms onset window
+ * (tempo-independent). Micro-retriggers and bleed notes that stack onto overlapping
+ * pitches within this window are deduplicated by pitch, so every simultaneous chord
+ * gets strictly unique finger numbers (never "1 1 3 3 4 5" on adjacent notes).
+ */
+const ONSET_WINDOW_SEC = 0.03;
+
+function noteOnsetSec(n: NoteEvent, secPerBeat: number): number {
+  return typeof n.startSec === 'number' && Number.isFinite(n.startSec)
+    ? n.startSec
+    : n.startBeat * secPerBeat;
+}
+
+function clusterHandNotes(
+  notes: NoteEvent[],
+  transposeSemitones: number,
+  secPerBeat: number
+): NoteCluster[] {
   const sorted = [...notes].sort((a, b) => a.startBeat - b.startBeat || a.pitch - b.pitch);
   const clusters: NoteCluster[] = [];
-  const ONSET_WINDOW_BEATS = 0.085; // Groups rolled LH chords (e.g. +0.02 beat arpeggio stagger)
 
   let i = 0;
   while (i < sorted.length) {
-    const startBeat = sorted[i].startBeat;
+    const startTime = noteOnsetSec(sorted[i], secPerBeat);
     const rawGroup: NoteEvent[] = [sorted[i]];
     i++;
-    while (i < sorted.length && sorted[i].startBeat - startBeat <= ONSET_WINDOW_BEATS) {
+    while (
+      i < sorted.length &&
+      noteOnsetSec(sorted[i], secPerBeat) - startTime <= ONSET_WINDOW_SEC
+    ) {
       rawGroup.push(sorted[i]);
       i++;
     }
 
     // Deduplicate identical pitches inside the same chord cluster
     const byPitch = new Map<number, { ids: string[]; fixed?: FingerNumber }>();
-    let endBeat = startBeat;
+    let endBeat = rawGroup[0].startBeat;
     for (const n of rawGroup) {
       const p = n.pitch + transposeSemitones;
       endBeat = Math.max(endBeat, n.startBeat + n.durationBeats);
@@ -324,21 +336,44 @@ function clusterHandNotes(notes: NoteEvent[], transposeSemitones: number): NoteC
       }
     }
 
-    const pitches = Array.from(byPitch.keys()).sort((a, b) => a - b);
+    let pitches = Array.from(byPitch.keys()).sort((a, b) => a - b);
+    let noteIdsByPitch = pitches.map((p) => byPitch.get(p)!.ids);
+    let fixedFingerByPitch = pitches.map((p) => byPitch.get(p)!.fixed);
+
+    // One hand has only five fingers. For 6+ note clusters (wide voicings or a
+    // lingering bleed note) label five evenly-spread chord tones — always
+    // including the outer notes — so every simultaneous label stays UNIQUE
+    // instead of printing something like "1 1 3 3 4 5".
+    if (pitches.length > 5) {
+      const n = pitches.length;
+      const keepIdx: number[] = [];
+      for (let k = 0; k < 5; k++) keepIdx.push(Math.round((k * (n - 1)) / 4));
+      const uniqueIdx = Array.from(new Set(keepIdx)).sort((a, b) => a - b);
+      pitches = uniqueIdx.map((i) => pitches[i]);
+      noteIdsByPitch = uniqueIdx.map((i) => noteIdsByPitch[i]);
+      fixedFingerByPitch = uniqueIdx.map((i) => fixedFingerByPitch[i]);
+    }
+
     clusters.push({
-      startBeat,
+      startBeat: rawGroup[0].startBeat,
       endBeat,
       pitches,
-      noteIdsByPitch: pitches.map((p) => byPitch.get(p)!.ids),
-      fixedFingerByPitch: pitches.map((p) => byPitch.get(p)!.fixed),
+      noteIdsByPitch,
+      fixedFingerByPitch,
     });
   }
 
   return clusters;
 }
 
-function solveHand(notes: NoteEvent[], hand: Hand, transposeSemitones: number, out: Map<string, FingerNumber>): void {
-  const clusters = clusterHandNotes(notes, transposeSemitones);
+function solveHand(
+  notes: NoteEvent[],
+  hand: Hand,
+  transposeSemitones: number,
+  secPerBeat: number,
+  out: Map<string, FingerNumber>
+): void {
+  const clusters = clusterHandNotes(notes, transposeSemitones, secPerBeat);
   if (clusters.length === 0) return;
 
   const allCands = clusters.map((c) => buildCandidates(c, hand));
@@ -401,11 +436,17 @@ function solveHand(notes: NoteEvent[], hand: Hand, transposeSemitones: number, o
 /**
  * Computes ergonomic piano finger numbers (1=thumb .. 5=pinky) for every NoteEvent.
  * Uses the song's transposed pitches so black-key thumb penalties match what you actually play.
+ * Simultaneous chords are clustered with a fixed ±30 ms onset window and deduplicated by
+ * pitch, so every simultaneous chord key gets a strictly unique finger number.
  * Any explicit `note.finger` already on a NoteEvent is preserved.
+ *
+ * `secPerBeat` (default 0.5 = 120 BPM) converts beat positions to seconds for the
+ * onset window when a note has no exact `startSec` field.
  */
 export function computeSongFingerings(
   notes: NoteEvent[],
-  transposeSemitones = 0
+  transposeSemitones = 0,
+  secPerBeat = 0.5
 ): Map<string, FingerNumber> {
   const result = new Map<string, FingerNumber>();
   const leftNotes: NoteEvent[] = [];
@@ -416,7 +457,7 @@ export function computeSongFingerings(
     else rightNotes.push(n);
   }
 
-  solveHand(leftNotes, 'L', transposeSemitones, result);
-  solveHand(rightNotes, 'R', transposeSemitones, result);
+  solveHand(leftNotes, 'L', transposeSemitones, secPerBeat, result);
+  solveHand(rightNotes, 'R', transposeSemitones, secPerBeat, result);
   return result;
 }

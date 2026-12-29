@@ -39,6 +39,19 @@ TRANSKUN_V2_AUG_DIR = Path("/opt/models/transkun_v2_aug")
 TRANSKUN_V2_AUG_GDRIVE_ID = "1Hg5ua8vYdtg1Y-MnXD0mLyhRK9Srd7hm"
 TRANSKUN_V2_AUG_SHA256 = "8bd6b4b5ddf9ce8c5f296a57859eec9f166cd337c35245ec2a2576d90be68c4c"
 
+# Optional neural upgrades. All are installed best-effort (|| true) so a missing
+# package or an incompatible dependency never breaks the Modal image build; the
+# pipeline auto-falls back to the built-in librosa/heuristic path when absent.
+#  - bs-roformer-infer: BS-RoFormer-SW 6-stem separator (~7.83 dB SDR piano stem).
+#    Too slow for Modal CPU by default — use it via SEPARATOR="bs_roformer_sw"
+#    on a GPU-enabled deployment, or run it on Colab (see IvoryPrep_0Bob_Pipeline.ipynb).
+#  - python-audio-separator: UVR5-style de-reverb (dereverb_echo_mbr_fused.ckpt).
+#  - PM2S (github.com/cheriell/PM2S): neural beat/downbeat/key/time-signature
+#    inference; downloads its Zenodo weights on first use.
+DEREVERB_MODEL = os.getenv("DEREVERB_MODEL", "dereverb_echo_mbr_fused")
+DEREVERB_ENABLED = os.getenv("DEREVERB_ENABLED", "1").strip().lower() not in ("0", "false", "off")
+PM2S_ENABLED = os.getenv("PM2S_ENABLED", "1").strip().lower() not in ("0", "false", "off")
+
 # Container image with ffmpeg, yt-dlp, Transkun V2 (+ V2 Aug checkpoint), Demucs, and FastAPI
 image = (
     modal.Image.debian_slim(python_version="3.11")
@@ -63,6 +76,16 @@ image = (
         "rm -f /tmp/tk_v2_aug.zip && "
         f"test \"$(sha256sum /opt/models/transkun_v2_aug/*/checkpoint.pt | awk '{{print $1}}')\" = \"{TRANSKUN_V2_AUG_SHA256}\" && "
         "echo 'Transkun V2 Aug downloaded and SHA-256 verified'"
+    )
+    # Best-effort optional upgrades (never fail the build).
+    .run_commands(
+        "pip install -q --no-cache-dir bs-roformer-infer || echo 'bs-roformer-infer unavailable (htdemucs_6s fallback)'"
+    )
+    .run_commands(
+        "pip install -q --no-cache-dir python-audio-separator || echo 'python-audio-separator unavailable (de-reverb skipped)'"
+    )
+    .run_commands(
+        "pip install -q --no-cache-dir 'git+https://github.com/cheriell/PM2S.git' || echo 'PM2S unavailable (librosa fallback)'"
     )
 )
 
@@ -700,6 +723,115 @@ def _infer_bar_chords(
     return chords
 
 
+
+def _gemini_edit_plan(
+    instruction: str,
+    notes: list[dict],
+    bpm: float,
+    time_signature: list[int],
+    selected_ids: list[str],
+) -> dict | None:
+    """Translate a plain-English practice edit into a validated symbolic plan.
+
+    This is the "Annie"-style assistant: the model never touches audio and never
+    returns note data — only a small, whitelisted plan the client applies locally
+    (so every change lands on the client's undo stack). Returns None when Gemini
+    is unavailable, so callers can fall back to the client-side parser.
+    """
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or not instruction.strip() or not notes:
+        return None
+
+    # Keep the prompt small: cap the note list, send only what matters.
+    compact_notes = [
+        {
+            "id": n.get("id"),
+            "p": n.get("pitch"),
+            "b": round(float(n.get("startBeat", 0.0)), 3),
+            "d": round(float(n.get("durationBeats", 0.0)), 3),
+            "h": n.get("hand"),
+            "v": n.get("velocity"),
+        }
+        for n in notes[:2500]
+    ]
+    selection = selected_ids[:400]
+
+    prompt = (
+        "You are Annie, a piano-score editing assistant inside IvoryPrep. "
+        "Translate the user's instruction into a STRICT JSON edit plan. "
+        "Allowed fields only: "
+        '{"dSemitones": int (-24..24), "dBeats": number (-8..8), "resizeBeats": number (-2..4), '
+        '"hand": "L"|"R"|null, "deleteBars": [int, ...], "quantizeGrid": number|null '
+        '(0.0625|0.125|0.25|0.5|1), "velocity": int|null (1..127), "explanation": string}. '
+        "Never invent note ids. Bar numbers are 1-based. If the instruction targets a "
+        "selection, leave bar fields empty; if it names bars, fill deleteBars or leave "
+        "everything 0/null. Omit fields that do not apply. "
+        f"tempo={bpm} bpm, timeSignature={time_signature}, "
+        f"selectedNoteCount={len(selection)}, totalNotes={len(compact_notes)}. "
+        f"Instruction: {instruction.strip()} "
+        f"Selected note ids: {json.dumps(selection)} "
+        f"Notes: {json.dumps(compact_notes, separators=(',', ':'))}"
+    )
+
+    body = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "responseMimeType": "application/json",
+            },
+        }
+    ).encode("utf-8")
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-3.5-flash-lite:generateContent?key={api_key}"
+    )
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        plan = json.loads(raw["candidates"][0]["content"]["parts"][0]["text"])
+    except Exception:
+        return None
+    if not isinstance(plan, dict):
+        return None
+
+    def _num(key: str, lo: float, hi: float, cast=float):
+        val = plan.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        return cast(max(lo, min(hi, val)))
+
+    clean: dict = {}
+    for key, lo, hi in (
+        ("dSemitones", -24, 24),
+        ("dBeats", -8, 8),
+        ("resizeBeats", -2, 4),
+        ("velocity", 1, 127),
+    ):
+        val = _num(key, lo, hi, int if key in ("dSemitones", "velocity") else float)
+        if val is not None and val != 0:
+            clean[key] = val
+    hand = plan.get("hand")
+    if hand in ("L", "R"):
+        clean["hand"] = hand
+    grid = _num("quantizeGrid", 0.0625, 1, float)
+    if grid is not None and grid > 0:
+        nearest = min([0.0625, 0.125, 0.25, 0.5, 1.0], key=lambda g: abs(g - grid))
+        clean["quantizeGrid"] = nearest
+    bars = plan.get("deleteBars")
+    if isinstance(bars, list):
+        clean["deleteBars"] = sorted(
+            {int(b) for b in bars if isinstance(b, (int, float)) and 1 <= int(b) <= 999}
+        )
+    explanation = plan.get("explanation")
+    clean["explanation"] = explanation.strip()[:280] if isinstance(explanation, str) else ""
+    return clean if any(k in clean for k in ("dSemitones", "dBeats", "resizeBeats", "hand", "deleteBars", "quantizeGrid", "velocity")) else None
+
+
 def _polish_chords_with_gemini(
     chords: list[dict],
     notes: list[dict],
@@ -810,12 +942,20 @@ def _polish_chords_with_gemini(
 
 
 def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
-    """Merge shattered sustained notes and collapse rapid machine-gun stutter bursts.
+    """Merge shattered sustained notes while preserving real re-strikes, grace notes & arpeggios.
 
-    On lush piano+strings/pad recordings or Demucs stems, Transkun frequently splits
-    a held note into 3–15 rapid same-pitch fragments (40–110ms apart) with wobbling
-    velocity. Real human piano re-strikes have either a clear release gap (>= 45ms)
-    with playable IOI (>= 120ms) or a sharp louder re-attack (+10 velocity).
+    Transkun's No-Pedal-Ext checkpoint leaves key-lift offsets separate from CC64
+    pedal events, so every sustained tail gets chopped into micro-retriggers
+    ("machine-gun" slivers). Three rules keep real expression while deleting them:
+
+      * Fragmented re-trigger (MERGE): same pitch, gap < 0.065s, and the second
+        onset isn't clearly louder than the first (next.vel <= prev.vel + 10)
+        -> merge into one held note.
+      * Real grace note (KEEP): different pitch, short duration (0.03–0.12s),
+        immediately followed (< 0.04s) by a nearby target pitch (1–2 semitones
+        away or a chord tone) that is equal or louder in velocity.
+      * Real arpeggio (KEEP): different pitches ascending/descending in tight
+        stagger (0.025–0.15s apart), sustained together via CC64.
     """
     by_pitch: dict[int, list[dict]] = {}
     for rn in inst_notes:
@@ -856,28 +996,21 @@ def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
                 deburst.extend(dict(r) for r in pitch_notes[i:j])
             i = j
 
-        # Step 2: Merge adjacent/overlapping tail fragments of the same sustained note.
-        # IMPORTANT: Transkun V2 Aug outputs pedal-extended note ends, so real re-played
-        # arpeggio notes have gap <= 0ms even 400–2000ms apart! ALWAYS guard by IOI.
+        # Step 2: Pairwise merge of decaying same-pitch slivers (the core rule).
+        # Real re-articulations (clean release gap, or clearly louder re-attack) and
+        # different-pitch grace/arpeggio notes are always kept as fresh notes.
         cur = dict(deburst[0])
         for nxt in deburst[1:]:
             gap = nxt["start"] - cur["end"]
-            ioi = nxt["start"] - cur["start"]
-            nxt_dur = nxt["end"] - nxt["start"]
-            is_stutter_overlap = ioi <= 0.11 and nxt["velocity"] <= cur["velocity"] + 8
-            is_tail_fragment = (
-                gap <= 0.06
-                and ioi <= 0.125
-                and nxt_dur <= 0.14
-                and nxt["velocity"] <= cur["velocity"] + 4
+            same_pitch_gap = 0.065
+            vel_reattack_margin = 10
+            is_decay_sliver = (
+                gap <= same_pitch_gap
+                and nxt["velocity"] <= cur["velocity"] + vel_reattack_margin
+                and (cur["end"] - cur["start"] < 0.25 or gap <= 0.03)
             )
-            is_faint_echo = (
-                gap <= 0.025
-                and ioi <= 0.18
-                and nxt_dur <= 0.14
-                and nxt["velocity"] <= cur["velocity"] - 14
-            )
-            if is_stutter_overlap or is_tail_fragment or is_faint_echo:
+            is_faint_echo = gap <= 0.03 and nxt["velocity"] < cur["velocity"] - 5
+            if is_decay_sliver or is_faint_echo:
                 cur["end"] = max(cur["end"], nxt["end"])
                 cur["velocity"] = max(cur["velocity"], nxt["velocity"])
             else:
@@ -889,49 +1022,52 @@ def _merge_retriggered_notes(inst_notes: list[dict]) -> list[dict]:
     return merged
 
 
-def _filter_synth_bleed_notes(inst_notes: list[dict], aggressive: bool = True) -> list[dict]:
-    """Remove ultra-high shimmer artifacts and faint simultaneous pad/overtone bleed.
+def _filter_synth_bleed_notes(inst_notes: list[dict], min_vel: int = 18) -> list[dict]:
+    """Kill low-confidence bleed & C7 shimmer while protecting real expression.
 
-    Preserves clean piano melodies, sparkling arpeggios, and intentional upper
-    extensions while stripping faint harmonic ghosts hiding under louder chords.
+    Rules (from the IvoryPrep accuracy plan):
+      * Drop isolated notes below velocity ~18–22, unless they are part of an
+        active melodic/grace-note cluster (a different-pitch neighbor within 0.15s).
+      * Drop notes above C6 (MIDI 84) / below E1 (MIDI 28) that are shorter than
+        0.06s and isolated (no neighboring notes within 0.15s) — one ghost overtone
+        at C7 must never force the whole bar into 8va or phantom grace notes.
+      * Explicitly tagged grace notes are always kept.
     """
     if not inst_notes:
         return inst_notes
 
-    cleaned: list[dict] = []
-    for idx, rn in enumerate(inst_notes):
+    ext = sorted(inst_notes, key=lambda x: x["start"])
+    n = len(ext)
+    kept: list[dict] = []
+    for i, rn in enumerate(ext):
         p = rn["pitch"]
         dur = rn["end"] - rn["start"]
         vel = rn["velocity"]
 
-        # Drop extreme faint ultra-high sparkle dust (e.g., G6+/C7+ overtones)
-        if p >= 92 and vel < 24 and dur < 0.14:
+        # Explicit grace notes survive every filter.
+        if rn.get("isGrace"):
+            kept.append(rn)
             continue
 
-        if aggressive:
-            # Drop short, very faint notes masked under a much louder simultaneous hit
-            if vel < 24 and dur < 0.09:
-                loud_simul = any(
-                    j != idx
-                    and abs(other["start"] - rn["start"]) <= 0.07
-                    and other["velocity"] >= vel + 24
-                    for j, other in enumerate(inst_notes)
-                )
-                if loud_simul:
-                    continue
+        # Active melodic / grace-note cluster protection: a soft note with close
+        # different-pitch neighbors is a real inner voice or ornament, not bleed.
+        has_neighbor = any(
+            j != i
+            and abs(ext[j]["start"] - rn["start"]) <= 0.15
+            and ext[j]["pitch"] != p
+            for j in range(max(0, i - 6), min(n, i + 7))
+        )
 
-            if p >= 88 and dur < 0.22 and vel < 34:
-                has_close_neighbor = any(
-                    j != idx
-                    and abs(other["start"] - rn["start"]) <= 0.07
-                    and 1 <= abs(other["pitch"] - p) <= 2
-                    and other["velocity"] >= vel + 8
-                    for j, other in enumerate(inst_notes)
-                )
-                if has_close_neighbor:
-                    continue
-        cleaned.append(rn)
-    return cleaned
+        # Drop low-confidence bleed (quiet isolated notes).
+        if vel < min_vel and not has_neighbor:
+            continue
+
+        # Drop isolated ultra-short extreme-octave shimmer / ghost dust.
+        if (p >= 84 or p <= 28) and dur < 0.06 and not has_neighbor:
+            continue
+
+        kept.append(rn)
+    return kept
 
 
 def _detect_song_type(y, sr: int) -> tuple[Literal["solo_piano", "full_band"], dict]:
@@ -1155,40 +1291,33 @@ def _wav_rms(path: Path) -> float:
 
 
 def _build_harmonic_mix(stem_dir: Path, out_wav: Path) -> Path | None:
-    """Adaptively blend htdemucs_6s harmonic stems (piano + other + bass + optional guitar).
+    """Feed Transkun the clean piano stem as the primary (usually sole) source.
 
-    htdemucs_6s frequently ducks or misroutes keys, Rhodes, organ, and bright
-    acoustic piano chords into ``other.wav`` (and occasionally ``guitar.wav``).
-    Measures stem RMS so when ``piano.wav`` is suspiciously quiet, ``other`` and
-    light ``guitar`` are boosted to rescue the missing chords while still
-    stripping drums and lead vocals.
+    htdemucs_6s's ``piano.wav`` already isolates the keys; blending ``other.wav``
+    (0.75x) + ``bass.wav`` (0.35x) feeds vocals, choir, pads, and cymbals straight
+    into Transkun — which is trained strictly on solo acoustic piano (Maestro V3) —
+    producing machine-gun slivers, C7 shimmer, and hallucinated chords. A tiny
+    ``other`` rescue (0.12x) is kept only for the rare case where the splitter
+    muted the keys entirely (piano RMS < 0.008); ``bass`` is never blended.
     """
     piano_p = stem_dir / "piano.wav"
     other_p = stem_dir / "other.wav"
-    bass_p = stem_dir / "bass.wav"
     guitar_p = stem_dir / "guitar.wav"
 
     piano_rms = _wav_rms(piano_p)
-    other_rms = _wav_rms(other_p)
-    guitar_rms = _wav_rms(guitar_p)
+    piano_nearly_silent = piano_rms < 0.008
 
-    # Detect when htdemucs_6s likely misrouted keys into other/guitar vs when piano stem is already strong
-    other_ratio = other_rms / (piano_rms + 1e-6) if other_rms > 0 else 0.0
-    guitar_ratio = guitar_rms / (piano_rms + 1e-6) if guitar_rms > 0 else 0.0
-    piano_weak = piano_rms < 0.015 or other_ratio > 2.2 or guitar_ratio > 2.8
-    piano_strong = piano_rms >= 0.025 and other_ratio <= 1.8 and guitar_ratio <= 2.2
+    # Healthy piano stem: transcribe it alone (cleanest possible input).
+    if piano_p.exists() and not piano_nearly_silent:
+        return piano_p
 
     weighted_stems: list[tuple[Path, float]] = []
     if piano_p.exists():
-        weighted_stems.append((piano_p, 1.80 if piano_strong else 1.65))
-    if other_p.exists():
-        # When piano.wav is strong, keep other.wav subtle (0.22x) so strings/pads don't cause shatter bursts
-        other_gain = 0.95 if piano_weak else (0.22 if piano_strong else 0.45)
-        weighted_stems.append((other_p, other_gain))
-    if bass_p.exists():
-        weighted_stems.append((bass_p, 0.25 if piano_weak else 0.16))
-    if guitar_p.exists() and (piano_weak or guitar_ratio > 2.2):
-        weighted_stems.append((guitar_p, 0.30 if piano_weak else 0.14))
+        weighted_stems.append((piano_p, 1.0))
+    if other_p.exists() and piano_nearly_silent:
+        weighted_stems.append((other_p, 0.12))
+    if guitar_p.exists() and piano_nearly_silent:
+        weighted_stems.append((guitar_p, 0.10))
 
     if not weighted_stems:
         return None
@@ -1319,8 +1448,155 @@ def _build_beat_mapper(
     return _linear_fallback(bpm)
 
 
+def _make_beat_grid(
+    beat_times_sec: list[float], audio_dur: float
+) -> tuple[int, Callable[[float], float], list[float]]:
+    """Build a (bpm, sec_to_beat_fn, beat_times) triple from explicit beat timestamps.
+
+    Shared by the librosa path and the PM2S neural path so both produce the same
+    strictly-monotonic, zero-drift beat grid for the frontend.
+    """
+    import numpy as np
+
+    bt = np.asarray([float(t) for t in beat_times_sec if float(t) >= 0.0], dtype=float)
+    bt = np.sort(bt)
+    if bt.size < 2:
+        dt = 60.0 / 100.0
+        n = max(2, int(math.ceil(max(audio_dur, dt) / dt)) + 1)
+        return 100, (lambda t: max(0.0, t / dt)), [round(i * dt, 4) for i in range(n)]
+
+    diffs = np.diff(bt)
+    diffs = diffs[(diffs > 0.05) & (diffs < 3.0)]
+    if diffs.size >= 2:
+        med_dt = float(np.median(diffs))
+        bpm = max(40, min(220, round(60.0 / med_dt)))
+    else:
+        med_dt = float(bt[-1] - bt[0]) / max(1, bt.size - 1)
+        bpm = max(40, min(220, round(60.0 / med_dt)))
+
+    filled: list[float] = [0.0] if bt[0] > 0.04 else [float(bt[0])]
+    for t in bt:
+        t = float(t)
+        if t - filled[-1] < max(0.05, med_dt * 0.4):
+            continue
+        filled.append(t)
+    target_end = max(audio_dur, filled[-1] + med_dt)
+    while filled[-1] < target_end - 0.02:
+        filled.append(filled[-1] + med_dt)
+
+    bt_arr = np.asarray(filled, dtype=float)
+    beat_idx = np.arange(bt_arr.size, dtype=float)
+    tail_dt = float(bt_arr[-1] - bt_arr[-2])
+
+    def sec_to_beat(t: float) -> float:
+        if t <= 0.0:
+            return 0.0
+        if t >= float(bt_arr[-1]):
+            return float(beat_idx[-1]) + (t - float(bt_arr[-1])) / tail_dt
+        return float(np.interp(t, bt_arr, beat_idx))
+
+    return bpm, sec_to_beat, [round(float(x), 4) for x in bt_arr]
+
+
+_PM2S_KEY_NAMES = {
+    "C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4, "F": 5,
+    "F#": 6, "Gb": 6, "G": 7, "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11,
+}
+
+
+def _analyze_with_pm2s(mid_path: Path) -> dict | None:
+    """Neural beat/downbeat/key/time-signature analysis via PM2S (ISMIR 2022).
+
+    PM2S (github.com/cheriell/PM2S) explicitly handles the 2x/0.5x tempo octave
+    errors and 6/8-vs-4/4 triplet-meter edge cases that trip heuristic tempo
+    guessers. Returns a dict with ``bpm``, ``timeSignature``, ``keyPc``,
+    ``keyMinor`` and ``beatTimes`` (seconds), or None when PM2S or its Zenodo
+    weights are unavailable — the pipeline then falls back to librosa.
+    """
+    if not PM2S_ENABLED:
+        return None
+    try:
+        from pm2s import CRNNJointPM2S
+        from pm2s.io.midi_read import read_note_sequence
+
+        proc = CRNNJointPM2S(ticks_per_beat=480)
+        note_seq = read_note_sequence(str(mid_path), 0, None)
+        beats, downbeats, _hand, key_changes, time_sig = proc.get_score_features(note_seq)
+
+        import numpy as np
+
+        beats_arr = np.asarray([float(b) for b in beats if float(b) >= 0.0], dtype=float)
+        beats_arr = np.sort(beats_arr)
+        if beats_arr.size < 4:
+            return None
+
+        # Time signature "4/4" / "6/8" / "3/4" / "2/4"
+        try:
+            num, den = (int(x) for x in str(time_sig).split("/")[:2])
+            time_signature = [num, den]
+        except Exception:
+            time_signature = [4, 4]
+
+        # Key: first key-signature change (e.g. (0.52, 'Db'))
+        key_pc, key_minor = 0, False
+        if key_changes:
+            first = key_changes[0]
+            name = first[1] if isinstance(first, (tuple, list)) else str(first)
+            name = str(name).strip()
+            if name.endswith("m"):
+                key_minor = True
+                name = name[:-1]
+            key_pc = _PM2S_KEY_NAMES.get(name, 0)
+
+        bpm, _sec_to_beat, beat_times = _make_beat_grid(
+            [round(float(x), 4) for x in beats_arr], float(beats_arr[-1]) + 1.0
+        )
+        return {
+            "bpm": bpm,
+            "timeSignature": time_signature,
+            "keyPc": int(key_pc),
+            "keyMinor": bool(key_minor),
+            "beatTimes": beat_times,
+        }
+    except Exception:
+        return None
+
+
+def _dereverb_wav(src: Path, dst: Path, model: str | None = None) -> Path | None:
+    """Optional de-reverb pass (python-audio-separator / UVR5 dereverb model).
+
+    Reverb-drenched songs (live gospel, hall-recorded ballads) make Transkun hear
+    decaying chords as new note attacks or C7 shimmer. Removing room/hall tails
+    stops that. Returns None (no-op) when the separator package or model is
+    unavailable so the pipeline always falls back to the unprocessed stem.
+    """
+    if not DEREVERB_ENABLED:
+        return None
+    model = model or DEREVERB_MODEL
+    try:
+        from audio_separator.separator import Separator
+    except Exception:
+        return None
+    try:
+        sep = Separator(output_dir=str(dst.parent), output_format="wav")
+        out_files = sep.separate(str(src), model_name=model)
+        if not out_files:
+            return None
+        wavs = [Path(f) for f in out_files if str(f).lower().endswith(".wav")]
+        if not wavs:
+            return None
+        if wavs[0] != dst:
+            wavs[0].replace(dst)
+        return dst
+    except Exception:
+        return None
+
+
 def _separate_full_band(
-    audio_path: Path, work_dir: Path, device_flag: str = "cpu"
+    audio_path: Path,
+    work_dir: Path,
+    device_flag: str = "cpu",
+    separator: str = "htdemucs_6s",
 ) -> tuple[Path, Path | None, Path | None]:
     sep_root = work_dir / "stems"
     sep_root.mkdir(parents=True, exist_ok=True)
@@ -1342,23 +1618,60 @@ def _separate_full_band(
         ],
         check=True,
     )
-    subprocess.run(
-        [
-            "demucs",
-            "-n",
-            "htdemucs_6s",
-            "--shifts",
-            "0",
-            "-d",
-            device_flag,
-            "-o",
-            str(sep_root),
-            str(norm_wav),
-        ],
-        check=True,
-    )
-    stem_dir = sep_root / "htdemucs_6s" / norm_wav.stem
+
+    stem_dir: Path | None = None
+    if separator == "bs_roformer_sw":
+        # BS-RoFormer-SW 6-stem (~7.83 dB SDR piano) via the bs-roformer-infer CLI.
+        # Too slow for Modal CPU by default — select it explicitly on GPU deployments.
+        try:
+            in_dir = sep_root / "roformer_in"
+            out_dir = sep_root / "roformer_sw"
+            in_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(norm_wav, in_dir / norm_wav.name)
+            subprocess.run(
+                [
+                    "bs-roformer-infer",
+                    "--input_folder",
+                    str(in_dir),
+                    "--output_folder",
+                    str(out_dir),
+                ],
+                check=True,
+            )
+            stem_dir = out_dir
+        except Exception:
+            stem_dir = None
+
+    if stem_dir is None:
+        subprocess.run(
+            [
+                "demucs",
+                "-n",
+                "htdemucs_6s",
+                "--shifts",
+                "0",
+                "-d",
+                device_flag,
+                "-o",
+                str(sep_root),
+                str(norm_wav),
+            ],
+            check=True,
+        )
+        stem_dir = sep_root / "htdemucs_6s" / norm_wav.stem
+
     piano_wav = stem_dir / "piano.wav"
+    if not piano_wav.exists():
+        candidates = sorted(stem_dir.rglob("*piano*.wav"))
+        piano_wav = candidates[0] if candidates else piano_wav
+
+    # De-reverb the extracted piano stem (hall/live tails cause phantom attacks).
+    if piano_wav.exists():
+        dereverb_wav = _dereverb_wav(piano_wav, work_dir / "piano_dereverb.wav")
+        if dereverb_wav is not None:
+            piano_wav = dereverb_wav
+
     piano_mp3 = _to_mp3(piano_wav, work_dir / "isolated_piano.mp3", "128k") if piano_wav.exists() else None
     piano_wav_opt = piano_wav if piano_wav.exists() else None
 
@@ -1406,6 +1719,7 @@ def _run_transcription_pipeline(
     title: str,
     work_dir: Path,
     song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = "auto",
+    separator: Literal["auto", "htdemucs_6s", "bs_roformer_sw"] = "auto",
 ) -> dict:
     import librosa
     import pretty_midi
@@ -1430,7 +1744,17 @@ def _run_transcription_pipeline(
     piano_mp3: Path | None = None
     piano_wav: Path | None = None
     if resolved_type == "full_band":
-        raw_tx_wav, piano_mp3, piano_wav = _separate_full_band(audio_path, work_dir, device_flag)
+        # "auto" prefers BS-RoFormer-SW when its CLI is installed (cleaner piano,
+        # ~7.83 dB SDR), falling back to htdemucs_6s. Modal CPU defaults to
+        # htdemucs_6s + de-reverb; run BS-RoFormer-SW on Colab/GPU deployments.
+        resolved_sep = "bs_roformer_sw" if separator == "auto" else separator
+        if resolved_sep == "bs_roformer_sw":
+            import shutil as _shutil
+            if _shutil.which("bs-roformer-infer") is None:
+                resolved_sep = "htdemucs_6s"
+        raw_tx_wav, piano_mp3, piano_wav = _separate_full_band(
+            audio_path, work_dir, device_flag, separator=resolved_sep
+        )
     else:
         raw_tx_wav = audio_path
 
@@ -1451,7 +1775,20 @@ def _run_transcription_pipeline(
         already_pedal_extended = True
     subprocess.run(tx_cmd, check=True)
 
-    bpm, sec_to_beat, beat_times = _build_beat_mapper(y, sr, audio_dur)
+    # Neural tempo/meter/key analysis (PM2S) with librosa fallback. PM2S catches
+    # the 2x/0.5x tempo octave errors and 6/8-vs-4/4 triplet-meter mistakes that
+    # heuristic tempo guessers make; when unavailable we keep the librosa grid.
+    pm2s_time_sig: list[int] | None = None
+    pm2s_key: tuple[int, bool] | None = None
+    pm2s_analysis = _analyze_with_pm2s(mid_path)
+    if pm2s_analysis is not None:
+        bpm, sec_to_beat, beat_times = _make_beat_grid(
+            pm2s_analysis["beatTimes"], audio_dur
+        )
+        pm2s_time_sig = pm2s_analysis["timeSignature"]
+        pm2s_key = (pm2s_analysis["keyPc"], pm2s_analysis["keyMinor"])
+    else:
+        bpm, sec_to_beat, beat_times = _build_beat_mapper(y, sr, audio_dur)
 
     pm = pretty_midi.PrettyMIDI(str(mid_path))
     raw_notes_sec: list[dict] = []
@@ -1464,7 +1801,7 @@ def _run_transcription_pipeline(
     for inst in pm.instruments:
         if inst.is_drum:
             continue
-        inst_pedals = _extract_pedal_intervals(inst.control_changes, audio_dur)
+        inst_pedals = _extract_pedal_intervals(ins.control_changes, audio_dur)
         pedal_intervals.extend(inst_pedals)
         inst_notes: list[dict] = []
         for n in inst.notes:
@@ -1480,19 +1817,19 @@ def _run_transcription_pipeline(
                     "velocity": vel,
                 }
             )
-        # Collapse shattered sustained notes & rapid machine-gun stutter bursts first
+        # Cleanup order (matches the Transkun CC64 + artifact-filter plan):
+        # 1) merge machine-gun re-trigger slivers, 2) tag real grace notes,
+        # 3) extend tails with CC64 sustain, 4) kill bleed/shimmer (grace-protected),
+        # 5) cross-check weak ghosts against the transcribed stem CQT.
         inst_notes = _merge_retriggered_notes(inst_notes)
-        # Remove ultra-high shimmer & faint simultaneous pad/overtone bleed
-        inst_notes = _filter_synth_bleed_notes(
-            inst_notes, aggressive=(resolved_type != "solo_piano")
-        )
-        # Verify weak/short candidate ghosts against the actual transcribed mix CQT
-        if resolved_type == "full_band" and piano_wav is not None:
-            inst_notes = _filter_cqt_ghost_notes(inst_notes, tx_wav)
         _tag_grace_notes(inst_notes)
         _apply_sustain_pedal(
             inst_notes, inst_pedals, already_pedal_extended=already_pedal_extended
         )
+        bleed_min_vel = 18 if resolved_type == "solo_piano" else 22
+        inst_notes = _filter_synth_bleed_notes(inst_notes, min_vel=bleed_min_vel)
+        if resolved_type == "full_band" and piano_wav is not None:
+            inst_notes = _filter_cqt_ghost_notes(inst_notes, tx_wav)
         raw_notes_sec.extend(inst_notes)
 
     raw_notes: list[dict] = []
@@ -1524,10 +1861,24 @@ def _run_transcription_pipeline(
         (n["startBeat"] + max(n["durationBeats"], n.get("sustainBeats", 0.0)) for n in notes),
         default=16.0,
     )
-    total_beats = int(math.ceil(max(max_beat, sec_to_beat(audio_dur)) / 4.0) * 4)
+    # Prefer PM2S's neural meter/key; fall back to heuristic detection.
     time_sig = _detect_time_signature_from_notes(notes)
+    if pm2s_time_sig is not None:
+        time_sig = pm2s_time_sig
+
+    # Round the song length to the detected meter's beat grouping.
+    beats_per_bar = (
+        time_sig[0] // 3
+        if (time_sig[1] == 8 and time_sig[0] >= 6 and time_sig[0] % 3 == 0)
+        else max(1, time_sig[0])
+    )
+    total_beats = int(
+        math.ceil(max(max_beat, sec_to_beat(audio_dur)) / beats_per_bar) * beats_per_bar
+    )
     key_pc, key_minor = _detect_key(notes, total_beats)
-    chords = _infer_bar_chords(notes, total_beats, 4, key_pc=key_pc, key_minor=key_minor)
+    if pm2s_key is not None:
+        key_pc, key_minor = pm2s_key
+    chords = _infer_bar_chords(notes, total_beats, beats_per_bar, key_pc=key_pc, key_minor=key_minor)
     chords = _polish_chords_with_gemini(chords, notes, key_pc, key_minor, total_beats)
 
     pedal_intervals.sort(key=lambda iv: iv[0])
@@ -1654,6 +2005,7 @@ def transcribe_audio_worker(
     audio_bytes: bytes,
     filename: str,
     song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = "auto",
+    separator: Literal["auto", "htdemucs_6s", "bs_roformer_sw"] = "auto",
 ) -> dict:
     work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_job_"))
     try:
@@ -1661,7 +2013,9 @@ def transcribe_audio_worker(
         raw_path = work_dir / f"input{suffix}"
         raw_path.write_bytes(audio_bytes)
         title = Path(filename or "Uploaded Song").stem
-        return _run_transcription_pipeline(raw_path, title, work_dir, song_type)
+        return _run_transcription_pipeline(
+            raw_path, title, work_dir, song_type, separator=separator
+        )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -1677,11 +2031,14 @@ def transcribe_audio_worker(
 def transcribe_youtube_worker(
     url: str,
     song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = "auto",
+    separator: Literal["auto", "htdemucs_6s", "bs_roformer_sw"] = "auto",
 ) -> dict:
     work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_yt_"))
     try:
         audio_file, title = _download_youtube_audio(url, work_dir)
-        return _run_transcription_pipeline(audio_file, title, work_dir, song_type)
+        return _run_transcription_pipeline(
+            audio_file, title, work_dir, song_type, separator=separator
+        )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -1712,6 +2069,39 @@ def fastapi_app():
     class TranscribeRequest(BaseModel):
         url: str
         song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = "auto"
+        separator: Literal["auto", "htdemucs_6s", "bs_roformer_sw"] = "auto"
+
+    class EditNotesRequest(BaseModel):
+        instruction: str
+        notes: list[dict] = []
+        selectedIds: list[str] = []
+        bpm: float = 120.0
+        timeSignature: list[int] = [4, 4]
+
+    @web_app.post("/edit-notes")
+    def edit_notes(req: EditNotesRequest):
+        """Annie-style natural-language score edits (symbolic only, no audio).
+
+        Returns a validated edit plan the client applies to its own note list, so
+        every assistant change is undoable in the player. 503 when no Gemini key
+        is configured — the client then falls back to its local parser.
+        """
+        if not req.instruction.strip():
+            raise HTTPException(status_code=400, detail="Instruction is empty.")
+        if not os.getenv("GEMINI_API_KEY", "").strip():
+            raise HTTPException(
+                status_code=503,
+                detail="Gemini is not configured on this server (set GEMINI_API_KEY in the ivoryprep-gemini Modal secret).",
+            )
+        plan = _gemini_edit_plan(
+            req.instruction, req.notes, req.bpm, req.timeSignature, req.selectedIds
+        )
+        if plan is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Could not turn that instruction into a score edit. Try: 'transpose selection up 2', 'delete bar 8', 'left hand', 'quantize to 1/16'.",
+            )
+        return {"plan": plan, "engine": "gemini"}
 
     @web_app.get("/health")
     def health():
@@ -1720,7 +2110,7 @@ def fastapi_app():
             "ok": True,
             "engine": "transkun-v2-aug" if v2_aug_ready else "transkun-v2",
             "v2AugLoaded": v2_aug_ready,
-            "version": 14,
+            "version": 15,
             "asyncJobs": True,
             "asyncYouTube": True,
             "exactBeatMap": True,
@@ -1734,20 +2124,29 @@ def fastapi_app():
             "arpeggioSafeMerge": True,
             "cleanChords": True,
             "compoundMeter": True,
+            "cc64PedalMerge": True,
+            "smartBleedFilter": True,
+            "dereverb": DEREVERB_ENABLED,
+            "dereverbModel": DEREVERB_MODEL,
+            "pm2s": PM2S_ENABLED,
+            "bsRoformer": True,
             "geminiPolish": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+            "annieEdits": bool(os.getenv("GEMINI_API_KEY", "").strip()),
             "modes": ["auto", "full_band", "full_mix", "solo_piano"],
+            "separators": ["auto", "htdemucs_6s", "bs_roformer_sw"],
         }
 
     @web_app.post("/transcribe-file-async")
     async def transcribe_file_async(
         file: UploadFile = File(...),
         song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = Form("auto"),
+        separator: Literal["auto", "htdemucs_6s", "bs_roformer_sw"] = Form("auto"),
     ):
         data = await file.read()
         if not data:
             raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
         call = transcribe_audio_worker.spawn(
-            data, file.filename or "upload.mp3", song_type
+            data, file.filename or "upload.mp3", song_type, separator
         )
         return {"jobId": call.object_id, "status": "queued"}
 
@@ -1756,7 +2155,7 @@ def fastapi_app():
         url = req.url.strip()
         if not url:
             raise HTTPException(status_code=400, detail="Missing YouTube URL.")
-        call = transcribe_youtube_worker.spawn(url, req.song_type)
+        call = transcribe_youtube_worker.spawn(url, req.song_type, req.separator)
         return {"jobId": call.object_id, "status": "queued"}
 
     @web_app.get("/jobs/{job_id}")
@@ -1784,7 +2183,7 @@ def fastapi_app():
         try:
             audio_file, title = _download_youtube_audio(url, work_dir)
             return _run_transcription_pipeline(
-                audio_file, title, work_dir, req.song_type
+                audio_file, title, work_dir, req.song_type, separator=req.separator
             )
         except RuntimeError as exc:
             msg = str(exc)
@@ -1806,6 +2205,7 @@ def fastapi_app():
     async def transcribe_file(
         file: UploadFile = File(...),
         song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = Form("auto"),
+        separator: Literal["auto", "htdemucs_6s", "bs_roformer_sw"] = Form("auto"),
     ):
         work_dir = Path(tempfile.mkdtemp(prefix="ivoryprep_file_"))
         try:
@@ -1813,7 +2213,9 @@ def fastapi_app():
             raw_path = work_dir / f"input{suffix}"
             raw_path.write_bytes(await file.read())
             title = Path(file.filename or "Uploaded Song").stem
-            return _run_transcription_pipeline(raw_path, title, work_dir, song_type)
+            return _run_transcription_pipeline(
+                raw_path, title, work_dir, song_type, separator=separator
+            )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         finally:

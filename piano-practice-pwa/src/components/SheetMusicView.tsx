@@ -22,6 +22,10 @@ interface SheetMusicViewProps {
   muteLH: boolean;
   muteRH: boolean;
   onSeekBeat: (beat: number) => void;
+  /** Score editing: selected note ids render with a teal ring */
+  selectedNoteIds?: Set<string>;
+  /** Click a chord column to select every note in it (shift = add) */
+  onSelectNotes?: (ids: string[], additive: boolean) => void;
 }
 
 // Refined compact engraving proportions with generous chord-symbol headroom
@@ -56,6 +60,8 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
   muteLH,
   muteRH,
   onSeekBeat,
+  selectedNoteIds,
+  onSelectNotes,
 }) => {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const [sigNum, sigDen] = song.timeSignature;
@@ -229,9 +235,14 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
       const barIdx = Math.floor(qBeat / beatsPerBar);
       const halfBarIdx = Math.floor((qBeat % beatsPerBar) / Math.max(1, beatsPerBar / 2));
 
-      // Use 8va display on treble chords reaching C6 (84+) so ledger lines never collide with chord names
-      const maxPitch = Math.max(...group.map((g) => g.pitch));
-      const is8va = isTreble && maxPitch >= 84;
+      // Use 8va display on treble chords reaching C6 (84+) so ledger lines never collide
+      // with chord names — but compute it from SUSTAINED notes only (>= ~100 ms). One
+      // ghost overtone at C7 (a transient bleed sliver) must never force the whole bar
+      // into 8va or produce colliding 8va markings.
+      const sustained = group.filter((g) => g.note.durationBeats * secPerBeat >= 0.1);
+      const sustainedMaxPitch =
+        sustained.length > 0 ? Math.max(...sustained.map((g) => g.pitch)) : -1;
+      const is8va = isTreble && sustained.length > 0 && sustainedMaxPitch >= 84;
 
       // Convert pitches to staff positions (shifted down 1 octave when marked 8va)
       const byStep = new Map<string, { item: MappedNote; step: number; accidental: string }>();
@@ -769,9 +780,42 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             const isSixteenth = col.maxDuration < 0.36;
             const hasRightOffset = col.notes.some((n) => n.headOffsetX > 0);
             const hasLeftOffset = col.notes.some((n) => n.headOffsetX < 0);
+            const colSelected =
+              !!selectedNoteIds && col.notes.some((n) => selectedNoteIds.has(n.id));
 
             return (
-              <g key={col.key} opacity={col.isMuted ? 0.42 : 1}>
+              <g
+                key={col.key}
+                opacity={col.isMuted ? 0.42 : 1}
+                className={onSelectNotes ? 'note-col clickable' : 'note-col'}
+                onClick={
+                  onSelectNotes
+                    ? (e) => {
+                        e.stopPropagation();
+                        onSelectNotes(
+                          col.notes.map((n) => n.id),
+                          e.shiftKey
+                        );
+                      }
+                    : undefined
+                }
+              >
+                {colSelected && (
+                  <rect
+                    x={col.x - 12}
+                    y={Math.min(...col.notes.map((n) => n.y)) - 8}
+                    width={24}
+                    height={
+                      Math.max(...col.notes.map((n) => n.y)) -
+                      Math.min(...col.notes.map((n) => n.y)) +
+                      16
+                    }
+                    rx={5}
+                    fill="rgba(20, 184, 166, 0.18)"
+                    stroke="rgba(20, 184, 166, 0.9)"
+                    strokeWidth={1}
+                  />
+                )}
                 {col.ledgerYs.map((ly, li) => (
                   <line
                     key={li}

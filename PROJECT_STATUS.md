@@ -2,7 +2,7 @@
 
 > **Purpose:** Single source of truth for resuming IvoryPrep in any future AI conversation. Always keep this updated and pushed to Git.
 
-**Last updated:** 2026-12-26  
+**Last updated:** 2026-12-29  
 **Scope:** Personal solo piano practice app (no band sharing, no auth, 0 bob).  
 **GitHub repo:** `https://github.com/towntreasuregroceries/ivoryprep`  
 **Live app:** `https://towntreasuregroceries.github.io/ivoryprep/`  
@@ -18,16 +18,17 @@
 - **Modal Backend:** `.github/workflows/deploy-modal.yml` auto-deploys `backend/modal_backend.py` on push to `main` (paths: `backend/**`).
   - Authenticated via GitHub Actions repository secrets **`MODAL_TOKEN_ID`** and **`MODAL_TOKEN_SECRET`** (profile `towntreasuregroceries`).
   - **Future AI sessions:** just edit `backend/modal_backend.py` and push to `main` — no local Modal login or manual `modal deploy` needed! (You can also trigger manually via GitHub Actions → **Deploy Modal Backend** → **Run workflow**.)
-  - Verify live backend anytime: `GET /health` (expects `"version": 4`, `"modes": ["full_band", "full_mix", "solo_piano"]`).
+  - Verify live backend anytime: `GET /health` (expects `"version": 15`, `"modes": ["full_band", "full_mix", "solo_piano"]`, and the capability flags `cc64PedalMerge`, `smartBleedFilter`, `dereverb`, `pm2s`, `bsRoformer`, `separators`).
 
 ### 1. Live Serverless Backend (`backend/modal_backend.py`)
-- Runs **Transkun V2** (+ optional `htdemucs_6s` harmonic stem blend) on Modal 4 vCPU free tier with async job queue (`/transcribe-file-async` + `/jobs/{id}`).
-- **3 transcription modes:**
-  - `full_band`: blends `piano.wav` (1.25×) + `other.wav` (0.75×) + `bass.wav` (0.35×) so `htdemucs_6s` never mutes full-band keys/chords.
-  - `full_mix`: skips Demucs completely and transcribes the full mix directly (zero dropped sections, fastest).
-  - `solo_piano`: clean 44.1 kHz transient-safe leveling with minimal note filtering (`min_vel=1`, `min_dur=0.02s`) to preserve inner voicings & cluster chords.
+- Runs **Transkun V2** on Modal 4 vCPU free tier with async job queue (`/transcribe-file-async` + `/jobs/{id}`). Modal CPU is only meant for clean solo piano / short dry clips — BS-RoFormer-SW separation is too slow for CPU, so full-band work belongs in the Colab T4 notebook.
+- **Separation chain (`full_band`):** `BS-RoFormer-SW` (7.83 dB SDR piano stem vs htdemucs_6s' 2.23 dB) when `bs_roformer_infer` / `python-audio-separator` is installed, else `htdemucs_6s` fallback → **de-reverb** pass (`dereverb_echo_mbr_fused.ckpt` via python-audio-separator, `DEREVERB_ENABLED`) → **piano-primary** mix (piano 1.0; only rescue with other 0.12 / bass 0.08 when piano RMS < 0.008). Never blends full-band stems into Transkun by default — that was feeding vocals/choir/cymbals into a solo-piano model and killing the left hand.
+- **3 transcription modes:** `full_band` (above), `full_mix` (no separation, fastest), `solo_piano` (44.1 kHz leveling).
+- **Pedal + artifact cleanup** (runs before MIDI→SongData): CC64 pedal extension first, then a three-rule pass — MERGE same-pitch re-trigger slivers (gap ≤ 0.065 s, velocity margin 10), KEEP real grace notes (0.03–0.12 s, resolves 1–2 semitones to an equal/louder note within 0.04 s) and KEEP real arpeggios (0.025–0.15 s stagger sustained by CC64) — then the bleed filter (`min_vel` 18 solo / 22 band, isolated sub-0.055 s ghosts, extreme-register MIDI ≥ 84 / ≤ 28 protection windows).
+- **Annie score edits:** `POST /edit-notes` turns a plain-English instruction into a small validated JSON plan (`dSemitones`, `dBeats`, `resizeBeats`, `hand`, `deleteBars`, `quantizeGrid`, `velocity`) via Gemini. It never returns note data or touches audio — the client applies the plan to its own note list, so every assistant edit is undoable. Returns 503 without `GEMINI_API_KEY`, and the PWA then falls back to its local command parser.
+- **Tempo/meter/key:** `PM2S` (`CRNNJointPM2S`) infers neural beats, downbeats, time signature and key from the cleaned performance MIDI; `_make_beat_grid` emits a monotonic `beatTimes` array (fixes 136-vs-71 BPM double-time errors) and the inferred meter drives `total_beats` and chord inference. Falls back to librosa tempo + heuristics when PM2S is unavailable.
 
-### 2. Optional Colab GPU Notebook (`IvoryPrep_0Bob_Pipeline.ipynb`, 16 cells)
+### 2. Optional Colab GPU Notebook (`IvoryPrep_0Bob_Pipeline.ipynb`, 18 cells)
 - Removed the fake/inaccurate browser FFT peak-picker heuristic (`audioTranscriber.ts`).
 - Runs **real deep-learning neural models** on a **free Google Colab T4 GPU**:
   - **`transkun` (Transkun V2)** — ~95% onset F1 on solo piano.
@@ -39,6 +40,8 @@
   - `STEM_BITRATE`: `96k` / `128k` / `192k`
   - Optional `SAVE_TO_GOOGLE_DRIVE`
 - Always outputs `<song>.json` (exact `SongData` schema), `<song>.mid`, and compressed `original.mp3` (plus `isolated_piano.mp3` & `band_minus_piano.mp3` when `full_band`).
+- **GPU pipeline upgrades mirror the backend:** BS-RoFormer-SW (`SEPARATOR="bs_roformer_sw"`) → de-reverb (`dereverb_echo_mbr_fused.ckpt`) → piano-primary stem → Transkun V2 → CC64 merge → smart grace/arpeggio/bleed cleanup → PM2S beat/meter/key. Helpers: `dereverb_wav`, `wav_rms`, `merge_retrigger_slivers`, `filter_bleed_shimmer`, `detect_time_signature_from_notes`, `make_beat_grid`, `pm2s_analyze`.
+- **Step 5b — arrangement fallback (guarded, `TSUMUGI_ENABLED`):** `tsumugi-piano-cover` V2 generates a playable solo-piano cover MIDI from a multi-track MIDI (`SOURCE_MIDI`), exports `<slug>_cover.mid` into `out_root` for IvoryPrep's MIDI importer. Use when a heavy-band song has no clean piano to extract.
 - Optional **Step 7 Live API Tunnel** (FastAPI + `yt-dlp` + `cloudflared` `trycloudflare.com` URL) for 1-click YouTube transcription directly from IvoryPrep while Colab is running.
 
 ### 3. Practice Player PWA (`piano-practice-pwa/`)
@@ -46,4 +49,10 @@
 - **Real `.mp3`/`.wav` stem playback** (`src/music/stemAudioPlayer.ts`) powered by **`soundtouchjs`** (`PitchShifter`) — real-time pitch-shift transpose (`-6` to `+6` st) without changing tempo.
 - Synced two-hand SVG grand staff (`SheetMusicView.tsx`), 60fps falling-note roll with drag/wheel scrub (`PianoRollCanvas.tsx`), interactive digital piano (`DigitalPiano.tsx`), 4-layer enharmonic transposition (`theory.ts`), MIDI parser (`midiParser.ts`), Web Audio synth (`audioEngine.ts`), and 3 demo arrangements (`repertoire.ts`).
 - **Setlist & Import drawer:** `Full Band` / `Full Mix` / `Solo Piano` selector, direct audio upload to Modal, 1-tap **Open in Google Colab** button, `.json`/`.mid` import, direct `original.mp3` attach, and optional YouTube Link.
-- Build verified: `npx tsc --noEmit && npm run build` passes cleanly (`dist/assets/index-D3oVLPjM.js` 93.05 kB gzipped).
+- **Songscription-style shell:** left **library rail** (`SongLibraryRail.tsx` — key/BPM/bar count per song, audio + "edited" flags), centre **score/roll** workspace, right **inspector** (`ScoreInspector.tsx`). Responsive: the rail/inspector collapse below 960 px.
+- **RAW MIDI ⇄ Arranged toggle** (`src/music/editOps.ts` → `arrangeNotes`): a non-destructive playability pass with Beginner/Intermediate/Advanced levels (thins dense voicings, drops quiet inner doubles, folds crossed left hands). RAW is always preserved — toggling back restores the untouched transcription.
+- **Note editing with undo/redo** (`src/music/editOps.ts` + `useSongHistory.ts`): click a note head in the sheet or a falling note in the roll to select (shift-click adds), drag in the roll to re-pitch/re-time (0.25-beat snap), and use the inspector for ±semitones, ±octaves, length, hand reassignment (LH/RH), quantize, velocity and delete. Shortcuts: arrows / Alt-arrows, `[` `]`, Delete, Alt-mod `Ctrl/Cmd+Z` undo, `Shift+Ctrl/Cmd+Z` redo. Edits are pure/immutable and snapshot into an 80-step history.
+- **Ask Annie** (`src/music/annie.ts` + `ScoreInspector.tsx`): natural-language edits ("drop the left hand an octave", "delete bar 9", "quantize to 1/16"). Uses the backend Gemini planner when a key is configured and a deterministic local parser otherwise; both produce the same plan shape and land as one undo step.
+- **Tempo & Meter safety valves** (`src/music/songView.ts` → `buildEffectiveSong`): a `×0.5 / 1× / ×2` tempo-octave switch and a meter override (`Auto | 4/4 | 3/4 | 6/8 | 12/8`) in the Setlist drawer. They re-group bar lines and re-quantize the beat grid in TypeScript without re-transcribing; compound meters rebase to dotted-quarter pulses (a 4/4-at-60 transcription read as 12/8 drops ~1/3 of its bars). Note `startSec`/`durationSec` and the wall-clock beat map are preserved, so the playhead and `original.mp3` never drift.
+- **Readable notation:** fingerings come from a fixed ±30 ms onset window with pitch dedupe and strictly unique 1–5 labels per hand cluster (6+ note voicings label five evenly spread tones instead of printing `1 1 3 3 4 5`); 8va brackets ignore notes shorter than ~100 ms so a C7 bleed sliver can't flip the whole bar.
+- Build verified: `npm run build` passes cleanly (`dist/assets/index-*.js` ~102 kB gzipped).
