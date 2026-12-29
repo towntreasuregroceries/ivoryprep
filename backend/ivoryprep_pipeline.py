@@ -206,9 +206,63 @@ def separate_full_band(audio_path: Path, song_out: Path, separator: str = 'bs_ro
     })
     return (piano_wav if piano_wav and piano_wav.exists() else norm_wav), piano_mp3, band_mp3, sep_used
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Transkun's `ncls` dependency publishes Windows wheels only up to CPython 3.11,
+# so a machine whose main venv is 3.12/3.13 cannot install it in-process. The
+# launcher therefore builds a small dedicated environment (.venv311) with torch
+# CUDA + transkun, and we drive its console script as a subprocess. That keeps
+# the GPU accuracy engine available without touching the main interpreter.
+ENGINE_VENV_NAMES = (
+    os.getenv('IVORYPREP_ENGINE_VENV', '').strip(),
+    '.venv311',
+    '.venv312',
+)
+
+
+def transkun_exe() -> 'str | None':
+    """Absolute path to a runnable `transkun` console script, or None."""
+    candidates = []
+    explicit = os.getenv('IVORYPREP_TRANSKUN_EXE', '').strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    for name in ENGINE_VENV_NAMES:
+        if not name:
+            continue
+        scripts = _REPO_ROOT / name / ('Scripts' if os.name == 'nt' else 'bin')
+        candidates.append(scripts / ('transkun.exe' if os.name == 'nt' else 'transkun'))
+    found = shutil.which('transkun')
+    if found:
+        candidates.append(Path(found))
+    for cand in candidates:
+        try:
+            if cand.exists():
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
+def transkun_python() -> 'str | None':
+    """Interpreter of the engine venv (used for `python -m transkun` fallbacks)."""
+    exe = transkun_exe()
+    if not exe:
+        return None
+    path = Path(exe)
+    scripts = path.parent
+    for name in ('python.exe', 'python'):
+        cand = scripts / name
+        if cand.exists():
+            return str(cand)
+    return None
+
+
 def run_transkun(wav_path: Path, mid_path: Path, use_no_ext: bool = False):
     device_flag = 'cuda' if torch.cuda.is_available() else 'cpu'
-    cmd = ['transkun', str(wav_path), str(mid_path), '--device', device_flag]
+    exe = transkun_exe() or 'transkun'
+    if exe != 'transkun' and '.venv' in exe:
+        print(f'Using the dedicated GPU engine environment: {Path(exe).parent.parent.name}')
+    cmd = [exe, str(wav_path), str(mid_path), '--device', device_flag]
     v2_aug = None if use_no_ext else find_v2_aug()
     if v2_aug is not None:
         cmd += ['--weight', str(v2_aug[0]), '--conf', str(v2_aug[1])]
@@ -217,6 +271,9 @@ def run_transkun(wav_path: Path, mid_path: Path, use_no_ext: bool = False):
     else:
         label = 'Transkun V2 No-Ext'
         already_pedal_extended = False
+    LAST_TRANSCRIPTION_REPORT['engineEnv'] = (
+        Path(exe).parent.parent.name if exe != 'transkun' and '.venv' in exe else 'main venv'
+    )
     print(f'Running {label} on {device_flag}...')
     subprocess.run(cmd, check=True)
     return label, already_pedal_extended
