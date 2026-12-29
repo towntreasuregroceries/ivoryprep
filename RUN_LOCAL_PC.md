@@ -173,6 +173,55 @@ and no mixed-content problem even without a tunnel — just open
 
 ---
 
+### Engines (what actually transcribes)
+
+| Engine | Needs | Quality | Notes |
+|---|---|---|---|
+| **Transkun V2** | Python 3.11/3.12 | best on piano | `backend/requirements-transkun.txt` |
+| **ByteDance** (`piano_transcription_inference`) | any Python, no compiler | very good | auto-used when Transkun is unavailable |
+
+The server imports the chosen engine at startup and prints
+`engines : transkun=no bytedance=yes`, downgrading rather than failing mid-song.
+`/health` reports the same as JSON (`engines`, `engineError`).
+
+### Model weights
+
+- **ByteDance checkpoint** (~165 MB): downloaded with Python (not `wget`) into
+  `backend/models/bytedance/`, or pre-fetched by the launcher. Delete it to force
+  a re-download.
+- **Transkun V2 Aug** (optional, better accuracy): drop the `.pt` + `.conf` pair
+  into `backend/models/transkun_v2_aug/`.
+- **demucs `htdemucs_6s`**: pulled by torch on the first full-band song.
+- **One weight folder:** the launcher sets `IVORYPREP_MODEL_DIR=<repo>\backend\models`
+  so the prefetch and the server agree (the pipeline's built-in default is a Colab path).
+
+### Optional: Gemini chord polish
+
+Chord symbols come from a Viterbi pass over the notes, so they are honest but
+sometimes clumsy (`Ab9/Db` where the notes really spell a `Db` triad). With a free
+Gemini key the server sends that pass's per-bar pitch-class/bass summary and keeps
+only answers inside the known chord vocabulary.
+
+1. Key from <https://aistudio.google.com/apikey>.
+2. Save it in **`backend/.env`** (git-ignored):
+
+   ```
+   GEMINI_API_KEY=your-key-here
+   ```
+
+   The launcher offers to write this file for you on the next start.
+3. The banner shows `gemini : enabled (...)`, `/health` exposes `gemini`, and the
+   console prints either `Gemini chord polish applied to N bars via <model>` or the
+   exact reason it was skipped.
+
+Model chain: `gemini-3.5-flash-lite → gemini-3.1-flash-lite → gemini-2.5-flash-lite`
+(override with `GEMINI_MODEL=a,b`). **Only chord names are affected** — notes,
+timing, hands and pedal stay neural-only, and they are never sent anywhere. Tony
+stays fully local.
+
+> Treat that key as a password. If it is ever pasted into a chat, a screenshot or a
+> commit, revoke it in AI Studio and generate a new one.
+
 ## 3. 8 GB VRAM notes
 
 - **`htdemucs_6s` (default)** — comfortable, 4–6 GB peak. Keep it.

@@ -119,6 +119,21 @@ if errorlevel 1 (
   python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118 || goto :fail
 )
 
+REM ---------- 2b. Optional Gemini key (chord-name polish) ----------
+REM Stored in backend\.env, which is git-ignored. Never committed, never logged.
+if exist "backend\.env" goto :key_done
+where more >nul 2>nul
+echo.
+echo   Optional: a Google Gemini API key lets the server tidy chord names after
+echo   transcription ^(Viterbi guesses like "Ab9/Db" get reviewed against the notes^).
+echo   Get one at https://aistudio.google.com/apikey - leave blank to skip.
+set "GKEY="
+set /p "GKEY=  Paste Gemini key (blank to skip): "
+if not defined GKEY goto :key_done
+echo GEMINI_API_KEY=%GKEY%> "backend\.env"
+echo   Saved to backend\.env ^(git-ignored^).
+:key_done
+
 REM ---------- 3. pipeline packages (never needs a C++ compiler) ----------
 echo   Checking the pipeline packages ^(numpy, fastapi, librosa, demucs...^)
 python -m pip install -r backend\requirements-local.txt --quiet || goto :fail
