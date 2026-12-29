@@ -84,6 +84,11 @@ class StemAudioPlayer {
     return { name, duration: audioBuffer.duration };
   }
 
+  /** Decoded buffer currently loaded in a slot (used to persist per-song audio). */
+  public getStemBuffer(slot: StemSlot): AudioBuffer | null {
+    return this.stems[slot]?.buffer ?? null;
+  }
+
   public loadStemBuffer(slot: StemSlot, audioBuffer: AudioBuffer, name: string): void {
     this.unloadStem(slot);
     this.stems[slot] = {
