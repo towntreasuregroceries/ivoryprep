@@ -30,6 +30,7 @@ import sys
 import threading
 import traceback
 import uuid
+import webbrowser
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -362,6 +363,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument('--work-dir', default=str(DEFAULT_WORK_DIR))
     parser.add_argument('--app', default=None, help='path to the built PWA (piano-practice-pwa/dist)')
     parser.add_argument('--tunnel', action='store_true', help='expose an https:// trycloudflare URL')
+    parser.add_argument('--open', action='store_true',
+                        help='open the player in the default browser once the server is up')
     args = parser.parse_args(argv)
 
     os.environ.setdefault('IVORYPREP_MODEL_DIR', str(Path(args.model_dir).resolve()))
@@ -374,8 +377,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         song_type=args.song_type, bitrate=args.bitrate,
     )
     configure(**CONFIG)
-
-    import uvicorn  # noqa: PLC0415
 
     device = device_report()
     print('=' * 64)
@@ -400,9 +401,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     api = build_app(static_dir)
 
-    for ip in lan_addresses():
-        print(f'  LAN URL    : http://{ip}:{args.port}')
     print(f'  localhost  : http://localhost:{args.port}')
+    if static_dir is not None:
+        print(f'  PC only    : just open http://localhost:{args.port} — player AND API, no tunnel')
+    else:
+        for ip in lan_addresses():
+            print(f'  LAN URL    : http://{ip}:{args.port}')
 
     if args.tunnel:
         url = start_tunnel(args.port)
@@ -412,6 +416,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f'   {url}')
             print('   drawer -> Advanced: live server transcription -> Server URL')
             print('=' * 64 + '\n')
+
+    missing_pkgs = []
+    for module in ('fastapi', 'uvicorn'):
+        try:
+            __import__(module)
+        except ImportError:
+            missing_pkgs.append(module)
+    if missing_pkgs:
+        print(f"\n[x] Missing Python package(s): {', '.join(missing_pkgs)}")
+        print('    Fix: pip install -r backend/requirements-local.txt')
+        print('    (or just run run_windows.bat, which installs them into .venv)')
+        return 1
+
+    import uvicorn  # noqa: PLC0415
+
+    if args.open:
+        target = f'http://localhost:{args.port}'
+        threading.Timer(1.5, lambda: webbrowser.open(target)).start()
 
     uvicorn.run(api, host=args.host, port=args.port, log_level='warning')
     return 0
