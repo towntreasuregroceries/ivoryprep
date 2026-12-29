@@ -193,7 +193,17 @@ def separate_full_band(audio_path: Path, song_out: Path, separator: str = 'bs_ro
         fc = ';'.join(parts) + f";{''.join(labels)}amix=inputs={len(weighted)}:normalize=0:dropout_transition=0,alimiter=limit=0.98:level=disabled[out]"
         cmd += ['-filter_complex', fc, '-map', '[out]', '-ar', '44100', '-ac', '2', '-sample_fmt', 's16', str(harm_wav)]
         subprocess.run(cmd, check=True)
+        LAST_TRANSCRIPTION_REPORT.update({
+            'sourceStem': 'rescue blend (piano + other + bass)',
+            'pianoRms': round(wav_rms(piano_wav), 4) if piano_wav and piano_wav.exists() else None,
+            'stemCount': len(stem_map),
+        })
         return harm_wav, piano_mp3, band_mp3, sep_used
+    LAST_TRANSCRIPTION_REPORT.update({
+        'sourceStem': 'isolated piano stem' if piano_wav and piano_wav.exists() else 'normalised input',
+        'pianoRms': round(wav_rms(piano_wav), 4) if piano_wav and piano_wav.exists() else None,
+        'stemCount': len(stem_map),
+    })
     return (piano_wav if piano_wav and piano_wav.exists() else norm_wav), piano_mp3, band_mp3, sep_used
 
 def run_transkun(wav_path: Path, mid_path: Path, use_no_ext: bool = False):
@@ -818,6 +828,57 @@ def _repair_hand_playability(events: list[dict], max_notes: int = HAND_MAX_NOTES
     return events, repairs
 
 
+LAST_TRANSCRIPTION_REPORT: dict = {}
+
+ONSET_TOLERANCE_SEC = 0.06
+
+
+def limit_onset_polyphony(raw_notes: list[dict], max_simultaneous: int = 10):
+    """Drop notes that a real piano could not sound at once.
+
+    A solo-piano model fed a choir/organ/drum mix hallucinates wide clusters. A piano
+    has ten fingers, so a 13-note onset is an artefact, not music - and it is also
+    what makes the result unplayable. Keep the musically defensible subset
+    (bass note, melody note, then loudest) and count what was discarded so the run
+    stays honest instead of silently inventing or silently deleting.
+    """
+    if not raw_notes:
+        return raw_notes, 0
+
+    def t(n: dict) -> float:
+        return float(n.get('start', n.get('startSec', n.get('startBeat', 0.0))))
+
+    ordered = sorted(raw_notes, key=lambda n: (t(n), int(n['pitch'])))
+    groups: list[list[dict]] = []
+    for note in ordered:
+        if groups and (t(note) - t(groups[-1][0])) <= ONSET_TOLERANCE_SEC:
+            groups[-1].append(note)
+        else:
+            groups.append([note])
+
+    kept: list[dict] = []
+    removed = 0
+    for group in groups:
+        if len(group) <= max_simultaneous:
+            kept.extend(group)
+            continue
+        by_pitch = sorted(group, key=lambda n: int(n['pitch']))
+        chosen_ids = {id(by_pitch[0]), id(by_pitch[-1])}          # bass + melody
+        for note in sorted(group, key=lambda n: -int(n.get('velocity', 0))):
+            if len(chosen_ids) >= max_simultaneous:
+                break
+            chosen_ids.add(id(note))
+        for note in group:
+            if id(note) in chosen_ids:
+                kept.append(note)
+            else:
+                removed += 1
+    if removed:
+        print(f'Polyphony cap: removed {removed} note(s) that would have needed more than '
+              f'{max_simultaneous} fingers at once (model bleed, not music).')
+    return kept, removed
+
+
 def split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
     """Assign L/R hands via global Viterbi / DP ergonomic partitioning.
 
@@ -1045,6 +1106,7 @@ def split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
             note_idx += 1
     out.sort(key=lambda x: (x.get("startSec", x["startBeat"]), x["pitch"]))
     out, repaired = _repair_hand_playability(out)
+    LAST_TRANSCRIPTION_REPORT['handMoves'] = repaired
     if repaired:
         print(f'Hand playability: moved {repaired} note(s) across hands '
               f'(limit {HAND_MAX_NOTES} fingers / {HAND_MAX_SPAN} semitones per hand).')
@@ -1064,6 +1126,8 @@ def split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
             sp = max(g['pitch'] for g in grp) - min(g['pitch'] for g in grp)
             prev = worst.get(hand, (0, 0))
             worst[hand] = (max(prev[0], len(grp)), max(prev[1], sp))
+    LAST_TRANSCRIPTION_REPORT['maxSimultaneous'] = max((v[0] for v in worst.values()), default=0)
+    LAST_TRANSCRIPTION_REPORT['maxHandSpan'] = max((v[1] for v in worst.values()), default=0)
     for hand, (cnt, sp) in sorted(worst.items()):
         if cnt > HAND_MAX_NOTES or sp > HAND_MAX_SPAN:
             print(f'Hand split note: {hand} still needs {cnt} notes / {sp} semitones at once '
@@ -1501,6 +1565,9 @@ def transcribe_to_song_json(tx_wav: Path, audio_path: Path, song_out: Path, titl
     tag_grace_notes(raw_notes_sec)
     apply_sustain_pedal(raw_notes_sec, pedal_intervals, already_pedal_extended=already_pedal_extended)
     raw_notes_sec = filter_bleed_shimmer(raw_notes_sec, min_vel=18 if resolved_mode == 'solo_piano' else 22)
+    raw_notes_sec, polyphony_removed = limit_onset_polyphony(
+        raw_notes_sec, max_simultaneous=10 if resolved_mode == 'full_band' else 12
+    )
     raw_notes = [{
         'pitch': rn['pitch'],
         'startBeat': sec_to_beat(rn['start']),
@@ -1525,6 +1592,25 @@ def transcribe_to_song_json(tx_wav: Path, audio_path: Path, song_out: Path, titl
     chords = infer_bar_chords(notes, total_beats, beats_per_bar, key_pc=key_pc, key_minor=key_minor)
     chords = polish_chords_with_gemini(chords, notes, key_pc, key_minor, total_beats, GEMINI_API_KEY)
     pedal_events = [{'startBeat': round(sec_to_beat(s), 4), 'endBeat': round(sec_to_beat(e), 4)} for s, e in pedal_intervals]
+    duration_s = max(0.001, float(audio_dur))
+    played_notes = [n for n in notes if not n.get('isGrace')]
+    LAST_TRANSCRIPTION_REPORT.update({
+        'engine': artist,
+        'mode': resolved_mode,
+        'noteCount': len(notes),
+        'notesPerSecond': round(len(played_notes) / duration_s, 2),
+        'polyphonyRemoved': polyphony_removed,
+        'handMoves': LAST_TRANSCRIPTION_REPORT.get('handMoves', 0),
+        'maxSimultaneous': LAST_TRANSCRIPTION_REPORT.get('maxSimultaneous', 0),
+        'separator': sep_used,
+        'sourceStem': LAST_TRANSCRIPTION_REPORT.get('sourceStem', 'unknown'),
+        'pianoRms': LAST_TRANSCRIPTION_REPORT.get('pianoRms'),
+        'durationSec': round(duration_s, 1),
+    })
+    if resolved_mode == 'full_band' and artist.startswith('ByteDance'):
+        report = LAST_TRANSCRIPTION_REPORT
+        print('NOTE: a solo-piano engine transcribed a full-band mix. Choir/organ/drums bleed '
+              'becomes ghost clusters; Transkun V2 or a piano-only recording is materially better.')
     return {
         'id': f'gp-{slug}',
         'title': title,

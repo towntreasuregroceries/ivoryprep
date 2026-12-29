@@ -225,6 +225,33 @@ YouTube challenges hardest. Downloads are serialized, so there is no burst-rate
 problem. Cookies are only needed for private/age-restricted/members-only content;
 treat a cookies file like a password, and prefer a throwaway account.
 
+### Why a full-band gospel track sounds like nonsense
+
+A solo-piano model (ByteDance, Transkun) is trained on **one piano, no band**. Feed it a
+choir, organ and drums and it reports the choir's sustained harmonies as chord clusters
+— which is why a run can end with "13 notes / 28 semitones at once". That is the model
+inventing, not the song.
+
+What the pipeline now does about it:
+
+1. **Polyphony cap** — more than 10 simultaneous notes (12 for a solo-piano source) is
+   physically impossible, so the extra notes are dropped and counted:
+   `Polyphony cap: removed 214 note(s) … (model bleed, not music)`.
+2. **Stem reporting** — the console and the app say which source was transcribed:
+   `source=isolated piano stem rms=0.021 notes/s=8.4 polyphonyRemoved=214 handMoves=173`.
+   A very low `rms` on the piano stem means htdemucs found almost no piano, i.e. treat
+   the result as a sketch.
+3. **A plain warning** when a solo-piano engine transcribed a full-band mix.
+
+What actually improves accuracy, in order:
+
+| Change | Effect |
+|---|---|
+| Upload a piano-only recording (or the isolated piano stem) | biggest single jump |
+| Transkun V2 engine (Python 3.12 venv) | better inner voices than ByteDance |
+| BS-RoFormer-SW separation instead of htdemucs_6s | cleaner piano stem on dense mixes (needs VRAM) |
+| `--song-type solo_piano` for a dry piano track | skips separation entirely |
+
 ### How hands are split
 
 - At most **5 notes per hand** and **13 semitones of reach** at any instant.

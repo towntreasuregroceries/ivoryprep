@@ -443,6 +443,8 @@ def transcribe_audio(job_id: str, audio_path: Path, title: str) -> None:
             raw_tx = audio_path
 
         tx_wav = pipeline.normalize_wav_44k(raw_tx, work / 'tx_input_44k.wav')
+        if hasattr(pipeline, 'LAST_TRANSCRIPTION_REPORT'):
+            pipeline.LAST_TRANSCRIPTION_REPORT.clear()
         song = pipeline.transcribe_to_song_json(
             tx_wav, audio_path, work, title, CONFIG['model'], resolved, sep_used=sep_used
         )
@@ -452,16 +454,26 @@ def transcribe_audio(job_id: str, audio_path: Path, title: str) -> None:
             'detectedMode': resolved,
             'engine': f"local-{CONFIG['model']}",
             'bandAudioBase64': base64.b64encode(mp3_orig.read_bytes()).decode('ascii'),
+            'report': dict(getattr(pipeline, 'LAST_TRANSCRIPTION_REPORT', {}) or {}),
         }
         if piano_mp3 is not None and piano_mp3.exists():
             result['pianoAudioBase64'] = base64.b64encode(piano_mp3.read_bytes()).decode('ascii')
 
         _set_job(job_id, status='done', result=result, finishedAt=time_now())
+        rep = result.get('report') or {}
         print(
             f"[job {job_id}] done — {len(song['notes'])} notes at {song['bpm']} BPM ({resolved}, "
             f"separator={sep_used})",
             flush=True,
         )
+        if rep:
+            print(
+                f"[job {job_id}] report: source={rep.get('sourceStem')} "
+                f"rms={rep.get('pianoRms')} notes/s={rep.get('notesPerSecond')} "
+                f"polyphonyRemoved={rep.get('polyphonyRemoved')} handMoves={rep.get('handMoves')} "
+                f"maxSimultaneous={rep.get('maxSimultaneous')}",
+                flush=True,
+            )
     except Exception as exc:
         detail = f'{type(exc).__name__}: {exc}'
         if isinstance(exc, ModuleNotFoundError) and exc.name:
