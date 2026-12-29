@@ -36,7 +36,20 @@ jobs:
           fi
 
       - name: Deploy ivoryprep-transcriber to Modal
+        id: deploy
+        continue-on-error: true
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
-        run: modal deploy backend/modal_backend.py
+        run: |
+          set -o pipefail
+          modal deploy backend/modal_backend.py 2>&1 | tee /tmp/modal-deploy.log
+
+      # Surface the tail of a failed deploy as a run annotation, so the failure is
+      # readable from the Actions UI / API without downloading logs.
+      - name: Report deploy failure
+        if: steps.deploy.outcome == 'failure'
+        run: |
+          tail -c 1200 /tmp/modal-deploy.log | tr '\n' ' ' > /tmp/tail.txt
+          echo "::error title=Modal deploy failed::$(cat /tmp/tail.txt)"
+          exit 1
