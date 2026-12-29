@@ -97,6 +97,10 @@ const DEFAULT_MIX: StemMix = {
 
 const BACKEND_URL_KEY = 'ivoryprep_backend_url_v2';
 const DEFAULT_BACKEND_URL = 'https://towntreasuregroceries--ivoryprep-transcriber-fastapi-app.us-east.modal.run';
+const BACKEND_ACTIONS_URL =
+  'https://github.com/towntreasuregroceries/ivoryprep/actions/workflows/deploy-modal.yml';
+const COLAB_URL =
+  'https://colab.research.google.com/github/towntreasuregroceries/ivoryprep/blob/main/IvoryPrep_0Bob_Pipeline.ipynb';
 
 function isWebpageUrl(url: string): boolean {
   const low = url.toLowerCase();
@@ -150,6 +154,33 @@ function parseYouTubeLink(raw: string): { kind: 'video' | 'playlist'; refId: str
     };
   }
   return null;
+}
+
+type BackendState = 'idle' | 'checking' | 'ok' | 'http-error' | 'unreachable';
+
+interface BackendHealth {
+  state: BackendState;
+  version?: number;
+  code?: number;
+  detail?: string;
+  checkedAt?: number;
+}
+
+/** Human-readable diagnosis for a failed backend call (fetch vs HTTP). */
+function describeBackendFailure(err: unknown, apiBase: string, code?: number): string {
+  if (code === 404) {
+    return `Transcription server returned 404 — the Modal app is not deployed or has stopped. Redeploy it from GitHub → Actions → "Deploy Modal Backend" → Run workflow, or use the Colab notebook (Copy URL for Colab).`;
+  }
+  if (code === 429) {
+    return `Transcription server is rate-limited (HTTP 429). Wait a minute and retry, or use Colab.`;
+  }
+  if (code && code >= 500) {
+    return `Transcription server failed (HTTP ${code}). This is a backend error, not your audio — retry, or use Colab.`;
+  }
+  if (err instanceof TypeError) {
+    return `Couldn't reach ${apiBase} from this device (network/CORS). The Modal app may be stopped or blocked on this connection — check the backend status, redeploy from GitHub Actions, or use Colab.`;
+  }
+  return err instanceof Error ? err.message : 'Transcription failed.';
 }
 
 export function App() {
@@ -238,6 +269,8 @@ export function App() {
   const [ytInput, setYtInput] = useState('');
   const [ytError, setYtError] = useState<string | null>(null);
   const [ytLoading, setYtLoading] = useState(false);
+  // Live backend diagnostics (makes a stopped/undeployed Modal app self-evident)
+  const [backendHealth, setBackendHealth] = useState<BackendHealth>({ state: 'idle' });
   const [backendUrl, setBackendUrl] = useState<string>(() => {
     try {
       const saved = (localStorage.getItem(BACKEND_URL_KEY) ?? '').trim();
@@ -257,6 +290,57 @@ export function App() {
       // Ignore storage error
     }
   }, [backendUrl]);
+
+  const checkBackendHealth = useCallback(async (): Promise<BackendHealth> => {
+    const apiBase = backendUrl.trim().replace(/\/+$/, '');
+    if (!apiBase || isWebpageUrl(apiBase)) {
+      const bad: BackendHealth = { state: 'unreachable', detail: 'No API server URL set.', checkedAt: Date.now() };
+      setBackendHealth(bad);
+      return bad;
+    }
+    setBackendHealth((prev) => ({ ...prev, state: 'checking' }));
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch(`${apiBase}/health`, { signal: controller.signal });
+      if (!res.ok) {
+        const bad: BackendHealth = {
+          state: 'http-error',
+          code: res.status,
+          detail:
+            res.status === 404
+              ? 'Modal app not deployed/stopped (404)'
+              : `Server responded HTTP ${res.status}`,
+          checkedAt: Date.now(),
+        };
+        setBackendHealth(bad);
+        return bad;
+      }
+      const body = (await res.json()) as { version?: number; ok?: boolean };
+      const good: BackendHealth = {
+        state: 'ok',
+        version: typeof body.version === 'number' ? body.version : undefined,
+        checkedAt: Date.now(),
+      };
+      setBackendHealth(good);
+      return good;
+    } catch {
+      const bad: BackendHealth = {
+        state: 'unreachable',
+        detail: 'Cannot reach the server from this device',
+        checkedAt: Date.now(),
+      };
+      setBackendHealth(bad);
+      return bad;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }, [backendUrl]);
+
+  // Probe the backend once on load and whenever the URL changes
+  useEffect(() => {
+    void checkBackendHealth();
+  }, [checkBackendHealth]);
 
   const parsedYt = useMemo(() => parseYouTubeLink(ytInput), [ytInput]);
   const isDefaultModalBackend = backendUrl.trim().replace(/\/+$/, '') === DEFAULT_BACKEND_URL;
@@ -1128,9 +1212,14 @@ export function App() {
         const contentType = startRes.headers.get('content-type') ?? '';
         if (contentType.includes('application/json')) {
           const errJson = (await startRes.json()) as { detail?: string; error?: string };
-          throw new Error(errJson.detail || errJson.error || `Server error (HTTP ${startRes.status}).`);
+          const serverMsg = errJson.detail || errJson.error;
+          throw new Error(
+            startRes.status === 404
+              ? describeBackendFailure(null, apiBase, 404)
+              : serverMsg || describeBackendFailure(null, apiBase, startRes.status)
+          );
         }
-        throw new Error(`Transcription server returned HTTP ${startRes.status}.`);
+        throw new Error(describeBackendFailure(null, apiBase, startRes.status));
       }
       const { jobId } = (await startRes.json()) as { jobId: string };
       if (!jobId) {
@@ -1148,9 +1237,13 @@ export function App() {
 
       await pollTranscriptionJob(apiBase, jobId, modeLabel, file.name, file.name);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to transcribe audio file.';
+      const raw = err instanceof Error ? err.message : 'Failed to transcribe audio file.';
+      const msg = /^(Failed to fetch|NetworkError|Load failed)/i.test(raw) || err instanceof TypeError
+        ? describeBackendFailure(err, apiBase)
+        : raw;
       setYtError(msg);
       showToast(msg);
+      void checkBackendHealth();
     } finally {
       setYtLoading(false);
       setTxStatus(null);
@@ -1193,11 +1286,25 @@ export function App() {
         if (startRes.status === 405) {
           throw new Error('This server URL rejected the request (HTTP 405). Make sure it is a live IvoryPrep API endpoint, not a webpage link.');
         }
+        setBackendHealth({
+          state: startRes.status === 404 ? 'http-error' : backendHealth.state,
+          code: startRes.status,
+          detail:
+            startRes.status === 404
+              ? 'Modal app not deployed/stopped (404)'
+              : `Server responded HTTP ${startRes.status}`,
+          checkedAt: Date.now(),
+        });
         if (contentType.includes('application/json')) {
           const errJson = (await startRes.json()) as { detail?: string; error?: string };
-          throw new Error(errJson.detail || errJson.error || `Server error (HTTP ${startRes.status}).`);
+          const serverMsg = errJson.detail || errJson.error;
+          throw new Error(
+            startRes.status === 404
+              ? describeBackendFailure(null, apiBase, 404)
+              : serverMsg || describeBackendFailure(null, apiBase, startRes.status)
+          );
         }
-        throw new Error(`Server returned HTTP ${startRes.status}. Double-check that your transcription server is running.`);
+        throw new Error(describeBackendFailure(null, apiBase, startRes.status));
       }
       const { jobId } = (await startRes.json()) as { jobId: string };
       if (!jobId) {
@@ -1216,8 +1323,14 @@ export function App() {
       await pollTranscriptionJob(apiBase, jobId, modeLabel, parsed.refId, 'YouTube');
       setYtInput('');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not reach the transcription server.';
-      setYtError(msg.includes('<html') ? 'Invalid server response (received a webpage instead of JSON API).' : msg);
+      const raw = err instanceof Error ? err.message : String(err);
+      const msg = raw.includes('<html')
+        ? 'Invalid server response (received a webpage instead of JSON API).'
+        : /^(Failed to fetch|NetworkError|Load failed)/i.test(raw) || err instanceof TypeError
+          ? describeBackendFailure(err, apiBase)
+          : raw;
+      setYtError(msg);
+      void checkBackendHealth();
     } finally {
       setYtLoading(false);
       setTxStatus(null);
@@ -1805,6 +1918,41 @@ export function App() {
                 <Settings2 size={12} /> {backendUrl && !backendUrl.includes('colab.research') && !backendUrl.includes('github.com') ? 'Server Set' : 'Backend'}
               </button>
             </div>
+
+            {/* Live backend health: a stopped/undeployed Modal app is the #1
+                cause of "HTTP 404" and "Failed to fetch" here, so say it plainly. */}
+            <div className={`backend-status ${backendHealth.state}`}>
+              <span className="backend-status-dot" />
+              <span className="backend-status-text">
+                {backendHealth.state === 'checking'
+                  ? 'Checking transcription server…'
+                  : backendHealth.state === 'ok'
+                    ? `Transcription server online${backendHealth.version ? ` · v${backendHealth.version}` : ''}`
+                    : backendHealth.state === 'http-error'
+                      ? `${backendHealth.detail ?? 'Server error'} — redeploy needed`
+                      : backendHealth.state === 'unreachable'
+                        ? (backendHealth.detail ?? 'Cannot reach the transcription server')
+                        : 'Transcription server not checked yet'}
+              </span>
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => void checkBackendHealth()}
+                disabled={backendHealth.state === 'checking'}
+              >
+                Recheck
+              </button>
+            </div>
+            {backendHealth.state === 'http-error' || backendHealth.state === 'unreachable' ? (
+              <div className="backend-fix-row">
+                <a className="copy-btn" href={BACKEND_ACTIONS_URL} target="_blank" rel="noreferrer">
+                  <ExternalLink size={12} /> Redeploy backend
+                </a>
+                <a className="copy-btn" href={COLAB_URL} target="_blank" rel="noreferrer">
+                  <ExternalLink size={12} /> Open Colab
+                </a>
+              </div>
+            ) : null}
 
             {isDefaultModalBackend && (
               <div className="yt-cloud-note">

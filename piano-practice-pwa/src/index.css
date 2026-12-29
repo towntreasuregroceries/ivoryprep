@@ -212,6 +212,65 @@ body,
   color: #5eead4;
 }
 
+/* ---------- Backend health ---------- */
+.backend-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 6px 0 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.backend-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #6b7280;
+  flex: none;
+}
+
+.backend-status-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.backend-status.ok .backend-status-dot {
+  background: #34d399;
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.16);
+}
+
+.backend-status.ok .backend-status-text {
+  color: #6ee7b7;
+}
+
+.backend-status.checking .backend-status-dot {
+  background: #fcd34d;
+}
+
+.backend-status.http-error .backend-status-dot,
+.backend-status.unreachable .backend-status-dot {
+  background: #f87171;
+  box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.16);
+}
+
+.backend-status.http-error .backend-status-text,
+.backend-status.unreachable .backend-status-text {
+  color: #fca5a5;
+}
+
+.backend-fix-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
 /* ---------- Inspector ---------- */
 .inspector {
   grid-area: inspector;
