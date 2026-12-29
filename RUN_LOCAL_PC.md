@@ -237,6 +237,27 @@ to compile C++ and fail. So the launcher builds a small dedicated environment th
 its own CUDA torch, and the server drives its console script as a subprocess — same GPU,
 no compiler, main venv untouched.
 
+**It will look frozen — that's the download, not a hang.** The launcher prints a box
+that says so, then pip's progress bars appear per wheel. torch CUDA is a single ~2.4 GB
+wheel, so on a 15–25 Mbit/s line expect **20–45 minutes**, and the estimate printed by
+pip will jump around. To watch it from a second window:
+
+```powershell
+Get-ChildItem "$env:LOCALAPPDATA\pip\Cache" -Recurse -File |
+  Measure-Object Length -Sum | Select-Object @{n='Megabytes';e={[math]::Round($_.Sum/1MB)}}
+```
+
+Run it twice a minute apart — if the number grows, it is downloading. If you'd rather
+practise now, `Ctrl+C`, then:
+
+```bat
+set IVORYPREP_SKIP_TRANSKUN=1
+run_windows.bat
+```
+
+ByteDance keeps working; you only lose accuracy, never features. Re-running without the
+skip later resumes and reuses everything already downloaded.
+
 **Setup (automatic):** install Python 3.11 once, then re-run `run_windows.bat`:
 
 ```bat

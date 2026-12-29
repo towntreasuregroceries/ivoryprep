@@ -158,20 +158,47 @@ if errorlevel 1 (
   echo       ByteDance will be used until then.
   goto :transkun_done
 )
-echo   Building the GPU accuracy engine ^(one time, ~2.5 GB: torch CUDA + Transkun V2^)...
-echo   This is the model that uses your NVIDIA card for note accuracy.
+echo.
+echo   ================================================================
+echo    Building the GPU accuracy engine - ONE TIME, about 2.5 GB.
+echo    This is the model that uses your NVIDIA card for note accuracy.
+echo.
+echo    Expect 10-45 minutes. The big download is torch CUDA and pip may
+echo    sit silently for long stretches - that is NOT a freeze, it is a
+echo    2.4 GB wheel arriving. Progress bars will appear below.
+echo.
+echo    You can safely leave this window alone. If you must stop, press
+echo    Ctrl+C and re-run this file later; pip keeps what it finished.
+echo    Started at %TIME%.  Want to practise now instead?
+echo      set IVORYPREP_SKIP_TRANSKUN=1   then re-run this file.
+echo   ================================================================
+echo.
 py -3.11 -m venv .venv311
 if errorlevel 1 goto :transkun_failed
 ".venv311\Scripts\python.exe" -m pip install --upgrade pip --quiet
-".venv311\Scripts\python.exe" -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118 --quiet
 if errorlevel 1 goto :transkun_failed
-".venv311\Scripts\python.exe" -m pip install -r backend\requirements-transkun.txt --quiet
+echo   [1/2] torch + torchaudio CUDA 11.8 ... %TIME%
+".venv311\Scripts\python.exe" -m pip install torch torchaudio ^
+  --index-url https://download.pytorch.org/whl/cu118 ^
+  --progress-bar on --no-input --retries 5 --timeout 60
+if errorlevel 1 goto :transkun_failed
+echo   [2/2] Transkun V2 ... %TIME%
+".venv311\Scripts\python.exe" -m pip install -r backend\requirements-transkun.txt ^
+  --progress-bar on --no-input --retries 5 --timeout 60
 if errorlevel 1 goto :transkun_failed
 ".venv311\Scripts\python.exe" -c "import torch;print('   engine torch:', torch.__version__, 'cuda:', torch.cuda.is_available())"
-if exist ".venv311\Scripts\transkun.exe" goto :transkun_done
+if exist ".venv311\Scripts\transkun.exe" goto :transkun_ready
+goto :transkun_failed
+:transkun_ready
+echo.
+echo   GPU accuracy engine ready at %TIME% - Transkun V2 will be used for the next song.
+echo.
+goto :transkun_done
 :transkun_failed
-echo   [!] The GPU accuracy engine could not be installed - using ByteDance instead.
-echo       Re-run this file to retry, or skip it forever with:
+echo.
+echo   [!] The GPU accuracy engine could not be installed - ByteDance still works.
+echo       Nothing is broken; you lose accuracy, not features.
+echo       Re-run this file to retry (finished downloads are cached), or skip it:
 echo         set IVORYPREP_SKIP_TRANSKUN=1
 if exist ".venv311" rmdir /s /q ".venv311"
 :transkun_done
