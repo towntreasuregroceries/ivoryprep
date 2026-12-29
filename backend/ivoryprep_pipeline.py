@@ -21,7 +21,7 @@ GEMINI_API_KEY         optional; only used for symbolic chord polish
 Generated from IvoryPrep_0Bob_Pipeline.ipynb cell "5. Helper Functions".
 Regenerate with: python3 scripts/sync_pipeline_module.py
 """
-import hashlib, json, math, os, shutil, subprocess, sys, urllib.request
+import hashlib, json, math, os, re, shutil, subprocess, sys, urllib.request
 from pathlib import Path
 import librosa, numpy as np, pretty_midi, torch
 
@@ -31,6 +31,21 @@ WORK_ROOT = Path(os.getenv('IVORYPREP_WORK_DIR', '/content/ivoryprep/work'))
 TRANSKUN_V2_AUG_DIR = Path(os.getenv('IVORYPREP_TRANSKUN_DIR', str(MODEL_ROOT / 'transkun_v2_aug')))
 TRANSKUN_V2_AUG_SHA256 = '8bd6b4b5ddf9ce8c5f296a57859eec9f166cd337c35245ec2a2576d90be68c4c'
 YOURMT3_DIR = Path(os.getenv('IVORYPREP_YOURMT3_DIR', str(MODEL_ROOT / 'YourMT3')))
+
+# Defaults for the values the notebook defines in its settings cell (2) and its
+# file-handling cell (8). Without them the module is unusable outside Colab:
+# transcribe_to_song_json() calls slugify() on its first line, so a missing
+# definition fails a job *after* the expensive separation + transcription work.
+STEM_BITRATE = os.getenv('IVORYPREP_BITRATE', '128k')
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
+SAVE_TO_GOOGLE_DRIVE = False  # Colab-only convenience; never set by the server
+
+
+def slugify(name: str) -> str:
+    """Short, filesystem-safe song slug (identical to the notebook's version)."""
+    s = re.sub(r'[^a-zA-Z0-9]+', '-', name.lower()).strip('-')
+    return s[:64] or 'song'
+
 
 # Optional upgrades (all guarded; the pipeline auto-falls back when absent)
 DEREVERB_MODEL = 'dereverb_echo_mbr_fused'

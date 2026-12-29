@@ -1356,6 +1356,19 @@ body,
   line-height: 1.4;
 }
 
+/* Upload/job failures sit next to the upload card, with a way out */
+.yt-error.upload-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 10px;
+}
+
+.yt-error.upload-error .mini-btn {
+  flex: 0 0 auto;
+}
+
 .yt-cloud-note {
   font-size: 11px;
   color: rgba(247, 242, 231, 0.72);
