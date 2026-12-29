@@ -3,15 +3,14 @@ REM ===================================================================
 REM  IvoryPrep - one-click local backend (Windows)
 REM
 REM  Double-click this file.
-REM    * First run installs everything into .venv (a few GB, be patient).
-REM    * It builds the player if dist\ is missing (needs Node.js).
-REM    * It starts the server and opens http://localhost:8000 for you.
+REM    * Repairs/installs the Python packages on every run (fast when fine).
+REM    * Builds the player if dist\ is missing (needs Node.js).
+REM    * Starts the server and opens http://localhost:8000 for you.
 REM
 REM  PC ONLY: nothing else to do - the browser window that opens is the
 REM           app, already connected to this server.
-REM  PHONE:   use the "HTTPS URL" it prints (requires cloudflared).
+REM  PHONE:   use the "HTTPS URL" it prints (needs cloudflared).
 REM ===================================================================
-setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 echo.
@@ -28,36 +27,61 @@ if errorlevel 1 (
 )
 
 REM ---------- 1. Python environment ----------
+REM NOTE: never skip this just because .venv exists. A half-finished install
+REM (torch done, the rest missing) is exactly how "No module named fastapi"
+REM happened before. pip is idempotent, so re-running is cheap when it is fine.
 if not exist ".venv\Scripts\python.exe" (
-  echo   First run - creating .venv and installing packages.
-  echo   This downloads a few GB ^(torch cu118^) and takes a while. Be patient.
-  echo.
+  echo   Creating .venv ...
   python -m venv .venv || goto :fail
-  call ".venv\Scripts\activate.bat"
-  python -m pip install --upgrade pip
-  echo.
-  echo   Installing torch with CUDA 11.8 wheels ^(GTX 10-series / Pascal^)...
-  python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118 || goto :fail
-  echo.
-  echo   Installing the rest of the pipeline...
-  python -m pip install -r backend\requirements-local.txt || goto :fail
-) else (
-  call ".venv\Scripts\activate.bat"
 )
 
+call ".venv\Scripts\activate.bat" || goto :fail
+python -m pip install --upgrade pip --quiet
+
+python -c "import torch" >nul 2>nul
+if errorlevel 1 (
+  echo   Installing torch with CUDA 11.8 wheels ^(GTX 10-series / Pascal^).
+  echo   This is a few GB - the first run takes a while. Be patient.
+  python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118 || goto :fail
+)
+
+echo   Checking the pipeline packages ^(numpy, fastapi, librosa, transkun, demucs...^)
+python -m pip install -r backend\requirements-local.txt --quiet || goto :fail
+
+python -c "import numpy, fastapi, uvicorn, librosa, pretty_midi, imageio_ffmpeg" >nul 2>nul
+if errorlevel 1 (
+  echo.
+  echo   [x] The pipeline packages did not install correctly.
+  echo       Run this by hand to see the real error:
+  echo         .venv\Scripts\activate
+  echo         pip install -r backend\requirements-local.txt
+  echo.
+  pause
+  exit /b 1
+)
+
+REM A package in requirements-local.txt can quietly replace the CUDA torch build with
+REM the CPU one. If that happened, put the CUDA wheels back once and re-check.
+python -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)"
+if errorlevel 1 (
+  echo   [i] torch can't see the GPU right now - repairing the CUDA build once.
+  python -m pip install --force-reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu118 || goto :fail
+)
+
+python -c "import torch; print('  GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU only')"
 python -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)"
 if errorlevel 1 (
   echo.
-  echo   [!] torch cannot see your GPU - it will run on the CPU instead: correct,
-  echo       just much slower. To fix, reinstall with:
-  echo       pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118
+  echo   [warn] Still CPU only. Transcription works but is slow. Check the GPU driver,
+  echo          and that this is the .venv python: .venv\Scripts\python -c "import torch"
   echo.
 )
 
+REM ffmpeg: serve.py bundles one from the imageio-ffmpeg wheel if nothing is on PATH.
 where ffmpeg >nul 2>nul
 if errorlevel 1 (
-  echo   [!] ffmpeg is missing - install it with:  winget install Gyan.FFmpeg
-  echo       ^(then close and reopen this window^)
+  echo   [i] No system ffmpeg - the bundled one will be used automatically.
+  echo       ^(Optional: winget install Gyan.FFmpeg for the system build.^)
   echo.
 )
 
@@ -65,11 +89,11 @@ REM ---------- 2. Build the player if it isn't built ----------
 if not exist "piano-practice-pwa\dist\index.html" (
   where npm >nul 2>nul
   if errorlevel 1 (
-    echo   [!] The player isn't built yet and Node.js is missing.
-    echo       Either install Node.js ^(https://nodejs.org^) and run this file again,
-    echo       or skip this: open the hosted player instead -
-    echo       https://towntreasuregroceries.github.io/ivoryprep/
-    echo       and paste the URL printed below into its Server URL box.
+    echo   [i] The player isn't built and Node.js is missing, so the server will run
+    echo       without it. Two options:
+    echo         * install Node.js from https://nodejs.org and run this file again, or
+    echo         * open https://towntreasuregroceries.github.io/ivoryprep/ and paste
+    echo           the URL printed below into its Server URL box.
     echo.
   ) else (
     echo   Building the player once ^(npm install + build^)...
@@ -86,15 +110,14 @@ REM ---------- 3. Start the server ----------
 set APP_ARG=
 if exist "piano-practice-pwa\dist\index.html" set APP_ARG=--app piano-practice-pwa\dist
 
-set TUNNEL_ARG=
 set OPEN_ARG=
 if exist "piano-practice-pwa\dist\index.html" set OPEN_ARG=--open
 
+set TUNNEL_ARG=
 where cloudflared >nul 2>nul
 if errorlevel 1 (
-  echo   [i] cloudflared not installed - no phone URL this time.
-  echo       PC only: that's fine, the player opens by itself.
-  echo       For the phone: winget install Cloudflare.cloudflared
+  echo   [i] cloudflared not installed - no phone URL this run. PC only is unaffected.
+  echo       For the phone later: winget install Cloudflare.cloudflared
   echo.
 ) else (
   set TUNNEL_ARG=--tunnel
