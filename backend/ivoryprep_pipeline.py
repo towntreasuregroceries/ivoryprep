@@ -211,12 +211,89 @@ def run_transkun(wav_path: Path, mid_path: Path, use_no_ext: bool = False):
     subprocess.run(cmd, check=True)
     return label, already_pedal_extended
 
+BYTEDANCE_CKPT_NAME = 'CRNN_note_F1=0.9677_pedal_F1=0.9186.pth'
+BYTEDANCE_CKPT_URL = (
+    'https://zenodo.org/record/4034264/files/'
+    'CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth?download=1'
+)
+BYTEDANCE_CKPT_MIN_BYTES = 160_000_000  # the package's own sanity threshold
+
+
+def find_bytedance_checkpoint():
+    """Locate the ByteDance weights: our model dir first, then the package default."""
+    candidates = [
+        MODEL_ROOT / 'bytedance' / BYTEDANCE_CKPT_NAME,
+        Path(os.path.expanduser('~')) / 'piano_transcription_inference_data'
+        / 'note_F1=0.9677_pedal_F1=0.9186.pth',
+    ]
+    for cand in candidates:
+        try:
+            if cand.exists() and cand.stat().st_size >= BYTEDANCE_CKPT_MIN_BYTES:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def ensure_bytedance_checkpoint() -> Path:
+    """Download the ~165 MB ByteDance checkpoint with Python, not `wget`.
+
+    piano_transcription_inference fetches its own weights via
+    `os.system('wget -O ...')`, which does not exist on Windows, so the engine
+    imported fine and then died with FileNotFoundError on the first song. We
+    download it ourselves (cross-platform, one-time, cached in the model dir) and
+    hand the path to PianoTranscription.
+    """
+    found = find_bytedance_checkpoint()
+    if found is not None:
+        return found
+
+    dest = MODEL_ROOT / 'bytedance' / BYTEDANCE_CKPT_NAME
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + '.part')
+    print(f'Downloading the ByteDance piano checkpoint (~165 MB, one time) to {dest}')
+
+    done = {'bytes': 0}
+
+    def _progress(block_count, block_size, total_size):
+        done['bytes'] = block_count * block_size
+        if total_size and total_size > 0:
+            pct = min(100, int(done['bytes'] * 100 / total_size))
+            step = pct // 20
+            if step != done.get('step'):
+                done['step'] = step
+                print(f'  … {pct}% of {total_size / 1e6:.0f} MB', flush=True)
+
+    try:
+        urllib.request.urlretrieve(BYTEDANCE_CKPT_URL, tmp, reporthook=_progress)
+    except Exception as exc:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            'Could not download the ByteDance piano checkpoint. '
+            f'Grab it manually and save it as {dest}\n'
+            f'  URL: {BYTEDANCE_CKPT_URL}\n'
+            f'  reason: {type(exc).__name__}: {exc}'
+        ) from exc
+
+    if tmp.stat().st_size < BYTEDANCE_CKPT_MIN_BYTES:
+        size = tmp.stat().st_size
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f'ByteDance checkpoint download is too small ({size} bytes, expected ~165 MB). '
+            f'Delete it and retry, or download manually: {BYTEDANCE_CKPT_URL}'
+        )
+    os.replace(tmp, dest)
+    print(f'Checkpoint saved: {dest}')
+    return dest
+
+
 def run_bytedance(wav_path: Path, mid_path: Path):
     from piano_transcription_inference import PianoTranscription, sample_rate
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    checkpoint = ensure_bytedance_checkpoint()
     print(f'Running ByteDance piano_transcription_inference on {device}...')
     audio, _ = librosa.load(str(wav_path), sr=sample_rate, mono=True)
-    transcriptor = PianoTranscription(device=device, checkpoint_path=None)
+    transcriptor = PianoTranscription(device=device, checkpoint_path=str(checkpoint))
     transcriptor.transcribe(audio, str(mid_path))
     return 'ByteDance', False
 
