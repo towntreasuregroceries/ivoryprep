@@ -287,6 +287,19 @@ export function App() {
   const [ytError, setYtError] = useState<string | null>(null);
   // Upload/job failures belong next to the upload button, not in the YouTube strip
   const [uploadError, setUploadError] = useState<string | null>(null);
+  // What the last transcription actually did (source stem, bleed removed, hand moves)
+  const [txReport, setTxReport] = useState<{
+    mode?: string;
+    engine?: string;
+    sourceStem?: string;
+    pianoRms?: number | null;
+    noteCount?: number;
+    notesPerSecond?: number;
+    polyphonyRemoved?: number;
+    handMoves?: number;
+    maxSimultaneous?: number;
+    separator?: string;
+  } | null>(null);
   const [ytLoading, setYtLoading] = useState(false);
   // Live backend diagnostics (makes a stopped/undeployed Modal app self-evident)
   const [backendHealth, setBackendHealth] = useState<BackendHealth>({ state: 'idle' });
@@ -1221,9 +1234,22 @@ export function App() {
       engine?: string;
       bandAudioBase64?: string;
       pianoAudioBase64?: string;
+      report?: {
+        mode?: string;
+        engine?: string;
+        sourceStem?: string;
+        pianoRms?: number | null;
+        noteCount?: number;
+        notesPerSecond?: number;
+        polyphonyRemoved?: number;
+        handMoves?: number;
+        maxSimultaneous?: number;
+        separator?: string;
+      };
     },
     sourceLabel: string
   ) => {
+    if (payload.report) setTxReport(payload.report);
     const newSong: SongData = {
       ...payload.song,
       id: payload.song.id || `tx-${Date.now()}`,
@@ -1310,6 +1336,18 @@ export function App() {
           engine?: string;
           bandAudioBase64?: string;
           pianoAudioBase64?: string;
+          report?: {
+            mode?: string;
+            engine?: string;
+            sourceStem?: string;
+            pianoRms?: number | null;
+            noteCount?: number;
+            notesPerSecond?: number;
+            polyphonyRemoved?: number;
+            handMoves?: number;
+            maxSimultaneous?: number;
+            separator?: string;
+          };
         };
       };
 
@@ -2118,6 +2156,30 @@ export function App() {
                 comes back as sheet music with the backing track attached.
               </div>
             )}
+
+            {txReport ? (
+              <div className="tx-report">
+                <strong>Last transcription</strong>
+                <span>
+                  {txReport.mode ? txReport.mode.replace('_', ' ') : 'mode unknown'}
+                  {txReport.separator && txReport.separator !== 'none' ? ` · ${txReport.separator}` : ''}
+                  {txReport.sourceStem ? ` · ${txReport.sourceStem}` : ''}
+                  {typeof txReport.pianoRms === 'number' ? ` (RMS ${txReport.pianoRms})` : ''}
+                </span>
+                <span>
+                  {txReport.noteCount ?? '—'} notes
+                  {typeof txReport.notesPerSecond === 'number' ? ` · ${txReport.notesPerSecond}/s` : ''}
+                  {txReport.polyphonyRemoved ? ` · removed ${txReport.polyphonyRemoved} impossible stack notes` : ''}
+                  {txReport.handMoves ? ` · ${txReport.handMoves} hand moves` : ''}
+                </span>
+                {typeof txReport.maxSimultaneous === 'number' && txReport.maxSimultaneous > 6 ? (
+                  <span className="tx-report-warn">
+                    Still {txReport.maxSimultaneous} notes at once somewhere — that is model bleed, not
+                    something a hand can play. A piano-only recording or the Transkun engine will be cleaner.
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
 
             {uploadError ? (
               <div className="yt-error upload-error">
