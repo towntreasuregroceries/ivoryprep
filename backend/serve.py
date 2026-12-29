@@ -105,8 +105,65 @@ def device_report() -> Dict[str, Any]:
     return info
 
 
+TOOL_NOTES: Dict[str, str] = {}
+
+
+def ensure_tools(work_dir: Path) -> Dict[str, str]:
+    """Make ffmpeg and transkun discoverable, including from a bare `python serve.py`.
+
+    - The venv's Scripts folder is prepended to PATH, so the `transkun` console
+      script resolves even when the venv was never activated.
+    - If ffmpeg is not on PATH, the imageio-ffmpeg wheel (a pip dependency) is
+      copied into <work>/bin as `ffmpeg` and that folder is prepended. That means
+      a fresh Windows install transcribes without a manual winget step.
+    """
+    notes: Dict[str, str] = {}
+
+    exe_dir = Path(sys.executable).parent
+    for candidate in (exe_dir, exe_dir / 'Scripts'):
+        if candidate.is_dir() and str(candidate) not in os.environ.get('PATH', ''):
+            os.environ['PATH'] = f"{candidate}{os.pathsep}{os.environ.get('PATH', '')}"
+
+    if shutil.which('ffmpeg') is None:
+        try:
+            import imageio_ffmpeg  # noqa: PLC0415
+
+            src = Path(imageio_ffmpeg.get_ffmpeg_exe())
+            shim_dir = work_dir / 'bin'
+            shim_dir.mkdir(parents=True, exist_ok=True)
+            target = shim_dir / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
+            if not target.exists() or target.stat().st_size != src.stat().st_size:
+                shutil.copy2(src, target)
+            os.chmod(target, 0o755)
+            os.environ['PATH'] = f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+            notes['ffmpeg'] = f'bundled ({target})'
+        except Exception as exc:
+            notes['ffmpeg'] = f'missing ({type(exc).__name__}: {exc})'
+    else:
+        notes['ffmpeg'] = f'system ({shutil.which("ffmpeg")})'
+
+    transkun = shutil.which('transkun')
+    notes['transkun'] = transkun or 'missing'
+    if transkun is None:
+        try:
+            import transkun  # noqa: F401, PLC0415
+
+            notes['transkun'] = 'importable, but no console script on PATH'
+        except Exception:
+            pass
+
+    TOOL_NOTES.clear()
+    TOOL_NOTES.update(notes)
+    return notes
+
+
 def missing_tools() -> list[str]:
-    return [tool for tool in ('ffmpeg', 'transkun') if shutil.which(tool) is None]
+    missing = []
+    if shutil.which('ffmpeg') is None:
+        missing.append('ffmpeg')
+    if shutil.which('transkun') is None:
+        missing.append('transkun')
+    return missing
 
 
 # --------------------------------------------------------------------------- #
@@ -231,6 +288,7 @@ def build_app(static_dir: Optional[Path] = None):
             'ready': _PIPELINE is not None,
             'pipelineError': _PIPELINE_ERROR,
             'missingTools': missing_tools(),
+            'tools': dict(TOOL_NOTES),
             'device': device_report(),
             'model': CONFIG['model'],
             'separator': CONFIG['separator'],
@@ -351,6 +409,11 @@ def start_tunnel(port: int) -> Optional[str]:
 def main(argv: Optional[list[str]] = None) -> int:
     global DEFAULT_WORK_DIR
 
+    try:  # keep progress visible even when output is redirected to a file
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
     parser = argparse.ArgumentParser(description='IvoryPrep local GPU transcription backend')
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--port', type=int, default=8000)
@@ -378,6 +441,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     configure(**CONFIG)
 
+    ensure_tools(DEFAULT_WORK_DIR)
     device = device_report()
     print('=' * 64)
     print('IvoryPrep local backend')
@@ -385,9 +449,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"  cuda       : {device.get('cuda')}  {device.get('gpu') or ''} {device.get('vramGb') or ''}")
     print(f"  model      : {CONFIG['model']}   separator: {CONFIG['separator']}")
     print(f"  work dir   : {DEFAULT_WORK_DIR}")
+    print(f"  ffmpeg     : {TOOL_NOTES.get('ffmpeg', '?')}")
+    print(f"  transkun   : {TOOL_NOTES.get('transkun', '?')}")
     tools = missing_tools()
     if tools:
-        print(f"  [!] missing executables: {', '.join(tools)} (install them before transcribing)")
+        print(f"  [WARN] missing: {', '.join(tools)} — transcription will fail until fixed")
+        if 'ffmpeg' in tools:
+            print('         fix: pip install imageio-ffmpeg   (or winget install Gyan.FFmpeg)')
+        if 'transkun' in tools:
+            print('         fix: pip install transkun')
     print('=' * 64)
 
     threading.Thread(target=worker_loop, daemon=True).start()

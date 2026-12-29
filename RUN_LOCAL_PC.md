@@ -33,6 +33,8 @@ Notes for the PC-only path:
   only matters when a *phone* has to reach the PC.
 - **Re-running the launcher** later just starts the server again — `dist/` and
   `.venv` are kept, so it goes straight to "Starting".
+- **No ffmpeg install needed:** if Windows has no `ffmpeg.exe`, the server copies the
+  one bundled with the `imageio-ffmpeg` wheel into `backend/work/bin/` and uses it.
 - **Keep the console window open** while transcribing. Closing it stops the
   server; the app keeps running, but uploads stop until you start it again.
 
@@ -180,7 +182,10 @@ and no mixed-content problem even without a tunnel — just open
 
 | Symptom | Fix |
 |---|---|
-| `/health` green but upload says `500` | Watch the console — usually `ffmpeg` or `transkun` missing from PATH, or a `.mp3` that ffmpeg can't decode. |
+| `No module named 'fastapi'` (or numpy) at startup | A half-finished first install. Re-run `run_windows.bat` — it now checks the packages on **every** run instead of trusting `.venv` to exist, and repairs what's missing. |
+| `/health` green but upload says `500` | Watch the console — usually `transkun` missing, or a file ffmpeg can't decode. Note the server bundles its own ffmpeg, so a missing system ffmpeg is no longer a blocker. |
+| `[WARN] missing: ffmpeg` | `pip install imageio-ffmpeg` (the launcher installs it), or `winget install Gyan.FFmpeg`. |
+| Warnings about NumPy on startup | Cosmetic — torch imported before numpy existed in that session. It disappears once the packages are installed and the server is restarted. |
 | `torch.cuda.is_available()` is `False` | Reinstall torch with the `cu118` index (step 1.3). Pascal needs the older CUDA build. |
 | `CUDA out of memory` | Use `--separator htdemucs_6s`, or `--song-type solo_piano`. |
 | Phone can't reach the LAN URL | Windows Defender Firewall → allow Python on *Private* networks, and keep both devices on the same Wi-Fi. |

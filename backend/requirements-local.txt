@@ -10,7 +10,8 @@
 #   pip install -r backend/requirements-local.txt
 #
 # You also need two executables on PATH (not pip packages):
-#   ffmpeg      - audio decode/encode         (winget install Gyan.FFmpeg)
+#   ffmpeg      - audio decode/encode         (auto-supplied by imageio-ffmpeg,
+#                                             or winget install Gyan.FFmpeg)
 #   transkun    - comes from the pip package below
 #   cloudflared - only for --tunnel           (winget install Cloudflare.cloudflared)
 
@@ -22,6 +23,7 @@ pretty_midi
 transkun
 demucs
 yt-dlp
+imageio-ffmpeg
 fastapi
 uvicorn
 python-multipart
