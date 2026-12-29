@@ -290,6 +290,11 @@ export function App() {
   const [ytLoading, setYtLoading] = useState(false);
   // Live backend diagnostics (makes a stopped/undeployed Modal app self-evident)
   const [backendHealth, setBackendHealth] = useState<BackendHealth>({ state: 'idle' });
+  const [backendInfo, setBackendInfo] = useState<{
+    youtube?: { ytdlp?: string | null; jsRuntime?: string | null; cookiesFile?: boolean; lastError?: string | null };
+    gemini?: { enabled?: boolean };
+    engines?: { transkun?: boolean; bytedance?: boolean };
+  }>({});
   const [backendUrl, setBackendUrl] = useState<string>(() => {
     try {
       const saved = (localStorage.getItem(BACKEND_URL_KEY) ?? '').trim();
@@ -335,7 +340,14 @@ export function App() {
         setBackendHealth(bad);
         return bad;
       }
-      const body = (await res.json()) as { version?: number; ok?: boolean };
+      const body = (await res.json()) as {
+        version?: number;
+        ok?: boolean;
+        youtube?: { ytdlp?: string | null; jsRuntime?: string | null; cookiesFile?: boolean; lastError?: string | null };
+        gemini?: { enabled?: boolean };
+        engines?: { transkun?: boolean; bytedance?: boolean };
+      };
+      setBackendInfo({ youtube: body.youtube, gemini: body.gemini, engines: body.engines });
       const good: BackendHealth = {
         state: 'ok',
         version: typeof body.version === 'number' ? body.version : undefined,
@@ -1405,7 +1417,7 @@ export function App() {
     }
 
     setYtLoading(true);
-    setTxStatus('Queuing YouTube transcription on Modal…');
+    setTxStatus('Downloading the YouTube link on your server…');
     try {
       const startRes = await fetch(`${apiBase}/transcribe-async`, {
         method: 'POST',
@@ -1422,8 +1434,8 @@ export function App() {
           code: startRes.status,
           detail:
             startRes.status === 404
-              ? 'Modal app not deployed/stopped (404)'
-              : `Server responded HTTP ${startRes.status}`,
+              ? `Nothing answering at ${hostOf(apiBase)} (404)`
+              : `${hostOf(apiBase)} responded HTTP ${startRes.status}`,
           checkedAt: Date.now(),
         });
         if (contentType.includes('application/json')) {
@@ -2216,11 +2228,30 @@ export function App() {
               </>
             ) : null}
 
-            {isDefaultModalBackend && (
+            {backendHealth.state === 'ok' ? (
+              backendInfo.youtube && !backendInfo.youtube.ytdlp ? (
+                <div className="yt-cloud-note">
+                  This server has no <code>yt-dlp</code>, so links cannot be fetched. Install it with
+                  {' '}<code>pip install &quot;yt-dlp[default]&quot;</code> and restart, or upload the MP3 above.
+                </div>
+              ) : backendInfo.youtube && !backendInfo.youtube.jsRuntime ? (
+                <div className="yt-cloud-note">
+                  Links will fail until a JavaScript runtime is available: run
+                  {' '}<code>pip install &quot;yt-dlp[deno]&quot;</code> or install Node.js 22+, then restart the
+                  server. Uploading the MP3 works right now.
+                </div>
+              ) : (
+                <div className="yt-cloud-note ok">
+                  Paste any YouTube link (video, <code>youtu.be</code> or Shorts) — this server downloads the
+                  audio and transcribes it. Nothing leaves your PC.
+                </div>
+              )
+            ) : isDefaultModalBackend ? (
               <div className="yt-cloud-note">
-                YouTube blocks direct downloads from cloud servers (bot verification). For instant transcription, upload your MP3/M4A above — or paste a link here to preview & copy for Colab.
+                Yt links need a live server. Upload an MP3 above, or connect the Colab tunnel / your PC
+                backend in Advanced.
               </div>
-            )}
+            ) : null}
 
             <form className="yt-form" onSubmit={handleTranscribeYouTubeNow}>
               <input

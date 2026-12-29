@@ -1356,6 +1356,13 @@ body,
   line-height: 1.4;
 }
 
+/* Positive capability note under the link field */
+.yt-cloud-note.ok {
+  background: rgba(52, 211, 153, 0.1);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  color: #a7f3d0;
+}
+
 /* Upload/job failures sit next to the upload card, with a way out */
 .yt-error.upload-error {
   display: flex;

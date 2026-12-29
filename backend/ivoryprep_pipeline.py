@@ -719,6 +719,105 @@ def apply_sustain_pedal(raw_notes_sec, pedal_intervals, already_pedal_extended: 
                     sustain_end = max(rn['end'], next_start - 0.015)
             rn['sustain_end'] = min(sustain_end, rn['start'] + 12.0)
 
+HAND_MAX_NOTES = 5      # five fingers
+HAND_MAX_SPAN = 13      # octave + a fifth when a chord genuinely needs it
+
+
+def _repair_hand_playability(events: list[dict], max_notes: int = HAND_MAX_NOTES,
+                             max_span: int = HAND_MAX_SPAN, passes: int = 4):
+    """Hand a note to the other hand whenever a hand would need six fingers or a stretch.
+
+    The DP below reasons about one onset slice at a time, so it cannot see a note that
+    is still *held* from earlier. That is how a part that looked fine became
+    unplayable: the right hand ends up holding C6 from the previous chord while it is
+    also asked to strike G4 - a twelfth inside one hand. This pass works on the real
+    sounding set at each onset (held + new) and moves the most extreme note across
+    when that keeps the receiving hand legal.
+    """
+    def start_t(ev: dict) -> float:
+        return float(ev['startSec']) if 'startSec' in ev else float(ev['startBeat']) * 0.5
+
+    def end_t(ev: dict) -> float:
+        if 'startSec' in ev:
+            return start_t(ev) + float(ev.get('sustainSec', ev.get('durationSec', 0.1)))
+        return (float(ev['startBeat']) + float(ev.get('sustainBeats', ev.get('durationBeats', 0.25)))) * 0.5
+
+    def span(group: list[dict]) -> int:
+        return max(e['pitch'] for e in group) - min(e['pitch'] for e in group) if len(group) > 1 else 0
+
+    def illegal(group: list[dict]) -> bool:
+        return len(group) > max_notes or span(group) > max_span
+
+    onsets = sorted({round(start_t(ev), 3) for ev in events})
+    repairs = 0
+    for _ in range(passes):
+        changed = False
+        for onset in onsets:
+            sounding = [
+                ev for ev in events
+                if start_t(ev) <= onset + 1e-6 and end_t(ev) > onset + 1e-6
+            ]
+            for hand, other in (('R', 'L'), ('L', 'R')):
+                group = [ev for ev in sounding if ev['hand'] == hand]
+                mates = [ev for ev in sounding if ev['hand'] == other]
+                if not illegal(group):
+                    continue
+
+                def can_accept(note: dict) -> bool:
+                    trial = mates + [note]
+                    return not illegal(trial)
+
+                while illegal(group):
+                    centre = sum(ev['pitch'] for ev in group) / len(group)
+                    # Prefer moving the note that starts right now (the decision being
+                    # made), then the furthest-from-centre held note.
+                    candidates = sorted(
+                        group,
+                        key=lambda ev: (
+                            0 if abs(start_t(ev) - onset) <= 0.05 else 1,
+                            -abs(ev['pitch'] - centre),
+                        ),
+                    )
+                    moved = False
+                    for cand in candidates:
+                        if can_accept(cand):
+                            cand['hand'] = other
+                            group.remove(cand)
+                            mates.append(cand)
+                            repairs += 1
+                            changed = True
+                            moved = True
+                            break
+                    if not moved or not group:
+                        break
+        if not changed:
+            break
+
+    # Second phase: undo hand crossings. When the right hand ends up below the left
+    # (a classic DP artefact on melodies that dip under the accompaniment), swap the
+    # offending notes if that keeps both hands legal.
+    for onset in onsets:
+        sounding = [
+            ev for ev in events
+            if start_t(ev) <= onset + 1e-6 and end_t(ev) > onset + 1e-6
+        ]
+        left = [ev for ev in sounding if ev['hand'] == 'L']
+        right = [ev for ev in sounding if ev['hand'] == 'R']
+        if not left or not right:
+            continue
+        low_r = min(right, key=lambda ev: ev['pitch'])
+        high_l = max(left, key=lambda ev: ev['pitch'])
+        if low_r['pitch'] >= high_l['pitch'] - 2:
+            continue
+        trial_l = [ev for ev in left if ev is not high_l] + [low_r]
+        trial_r = [ev for ev in right if ev is not low_r] + [high_l]
+        if not illegal(trial_l) and not illegal(trial_r):
+            low_r['hand'], high_l['hand'] = 'L', 'R'
+            repairs += 1
+
+    return events, repairs
+
+
 def split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
     """Assign L/R hands via global Viterbi / DP ergonomic partitioning.
 
@@ -763,15 +862,15 @@ def split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
         cost = 0.0
         if k == 5:
             cost += 2.5
-        elif k > 5:
-            cost += 80.0 * (k - 4)
+        elif k > HAND_MAX_NOTES:
+            cost += 400.0 * (k - HAND_MAX_NOTES)  # a hand has five fingers
         if span <= 12:
             return cost
-        if span <= 14:
+        if span <= HAND_MAX_SPAN:
             return cost + 1.8 * (span - 12)
         if span <= 16:
-            return cost + 3.6 + 4.5 * (span - 14)
-        return cost + 12.6 + 50.0 * (span - 16)
+            return cost + 1.8 + 6.0 * (span - HAND_MAX_SPAN)
+        return cost + 19.8 + 60.0 * (span - 16)
 
     def _emission_cost(lh: list[dict], rh: list[dict], full_span: int, full_len: int) -> float:
         cost = _span_cost(lh) + _span_cost(rh)
@@ -945,6 +1044,30 @@ def split_hands_dynamic(notes_raw: list[dict]) -> list[dict]:
             out.append(evt)
             note_idx += 1
     out.sort(key=lambda x: (x.get("startSec", x["startBeat"]), x["pitch"]))
+    out, repaired = _repair_hand_playability(out)
+    if repaired:
+        print(f'Hand playability: moved {repaired} note(s) across hands '
+              f'(limit {HAND_MAX_NOTES} fingers / {HAND_MAX_SPAN} semitones per hand).')
+
+    # Report what is still physically impossible instead of pretending it is fine.
+    worst: dict = {}
+    for onset in sorted({round(float(e.get('startSec', e['startBeat'] * 0.5)), 3) for e in out}):
+        sounding = [
+            e for e in out
+            if float(e.get('startSec', e['startBeat'] * 0.5)) <= onset + 1e-6
+            and float(e.get('startSec', e['startBeat'] * 0.5)) + float(e.get('sustainSec', e.get('durationSec', 0.1))) > onset + 1e-6
+        ]
+        for hand in ('L', 'R'):
+            grp = [e for e in sounding if e['hand'] == hand]
+            if len(grp) < 2:
+                continue
+            sp = max(g['pitch'] for g in grp) - min(g['pitch'] for g in grp)
+            prev = worst.get(hand, (0, 0))
+            worst[hand] = (max(prev[0], len(grp)), max(prev[1], sp))
+    for hand, (cnt, sp) in sorted(worst.items()):
+        if cnt > HAND_MAX_NOTES or sp > HAND_MAX_SPAN:
+            print(f'Hand split note: {hand} still needs {cnt} notes / {sp} semitones at once '
+                  f'(source audio has a simultaneous stack wider than two hands - likely bleed)')
     for i, evt in enumerate(out):
         evt["id"] = f"n-{i}"
     return out
