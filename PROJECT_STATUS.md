@@ -2,7 +2,7 @@
 
 > **Purpose:** Single source of truth for resuming IvoryPrep in any future AI conversation. Always keep this updated and pushed to Git.
 
-**Last updated:** 2026-12-29  
+**Last updated:** 2026-12-29 (local PC backend added)  
 **Scope:** Personal solo piano practice app (no band sharing, no auth, 0 bob).  
 **GitHub repo:** `https://github.com/towntreasuregroceries/ivoryprep`  
 **Live app:** `https://towntreasuregroceries.github.io/ivoryprep/`  
@@ -43,7 +43,13 @@
 - **GPU pipeline upgrades mirror the backend:** BS-RoFormer-SW (`SEPARATOR="bs_roformer_sw"`) → de-reverb (`dereverb_echo_mbr_fused.ckpt`) → piano-primary stem → Transkun V2 → CC64 merge → smart grace/arpeggio/bleed cleanup → PM2S beat/meter/key. Helpers: `dereverb_wav`, `wav_rms`, `merge_retrigger_slivers`, `filter_bleed_shimmer`, `detect_time_signature_from_notes`, `make_beat_grid`, `pm2s_analyze`.
 - **Section 7 — free live backend (the "just upload an MP3" path):** the notebook starts a FastAPI server + cloudflared tunnel exposing exactly the app's contract — `GET /health`, `POST /transcribe-file-async` (MP3 upload → job id), `POST /transcribe-async` (YouTube), `GET /jobs/{id}` → `{status, result:{song, bandAudioBase64, detectedMode, engine}}`. Paste the printed `https://….trycloudflare.com` URL into the drawer's **Advanced: live server transcription** and the app's upload button transcribes on the free T4 GPU. The URL changes per Colab session and dies when the runtime disconnects. Contract verified with a FastAPI TestClient against the real cell source.
 - **Step 5b — arrangement fallback (guarded, `TSUMUGI_ENABLED`):** `tsumugi-piano-cover` V2 generates a playable solo-piano cover MIDI from a multi-track MIDI (`SOURCE_MIDI`), exports `<slug>_cover.mid` into `out_root` for IvoryPrep's MIDI importer. Use when a heavy-band song has no clean piano to extract.
-- Optional **Step 7 Live API Tunnel** (FastAPI + `yt-dlp` + `cloudflared` `trycloudflare.com` URL) for 1-click YouTube transcription directly from IvoryPrep while Colab is running.
+- **Section 5 now loads `backend/ivoryprep_pipeline.py` from the repo** instead of holding 1.2k lines inline, so notebook and PC server can never drift. (A local `/content/ivoryprep/backend/` copy wins if present; otherwise it fetches `raw.githubusercontent.com/.../main/backend/ivoryprep_pipeline.py`.)
+
+### 2b. Local GPU backend on your own PC (`backend/serve.py` + `backend/ivoryprep_pipeline.py`)
+- **Shared code, one source of truth:** the entire transcription stack was extracted from notebook cell 5 into **`backend/ivoryprep_pipeline.py`** (functions: `separate_full_band`, `run_transkun`, `dereverb_wav`, `merge_retrigger_slivers`, `filter_bleed_shimmer`, `pm2s_analyze`, `split_hands_dynamic`, `infer_bar_chords`, `transcribe_to_song_json`, …). The notebook's section 5 now *downloads and execs that file* (cached), and `backend/serve.py` imports it — Colab and the PC run byte-identical code. Model paths honour `IVORYPREP_MODEL_DIR` / `IVORYPREP_WORK_DIR` / `IVORYPREP_TRANSKUN_DIR` / `IVORYPREP_YOURMT3_DIR`; regenerate with `python3 scripts/sync_pipeline_module.py` if you edit the notebook cell.
+- **`backend/serve.py`** = FastAPI server with the same contract as the Colab tunnel and Modal app (`/health` v16, `/transcribe-file-async`, `/transcribe-async`, `/jobs/{id}`), a serialized job queue so two uploads can't fight over the GPU, `/health` reporting device + missing executables, and optional `--tunnel` (cloudflared quick tunnel) because an HTTPS page cannot call a plain `http://192.168.x.x` backend. `--app piano-practice-pwa/dist` also serves the player, so the phone gets one origin and the PWA's same-origin auto-detect connects with no typing. Returns `pianoAudioBase64` too, which the player loads into the piano stem slot.
+- Verified with FastAPI's TestClient against a stubbed pipeline: health, multipart upload → job, done payload (`song`, `bandAudioBase64`, `pianoAudioBase64`, `detectedMode`, `engine`), unknown-job 404, empty-URL 400. Also smoke-started with `--app dist`: `/health` returns `version: 16`, `localServer: true`, `missingTools: ["ffmpeg","transkun"]`, and `/` serves `index.html`.
+- Setup guide for a Pascal GTX 1080 / 8 GB: **`RUN_LOCAL_PC.md`** (torch cu118 wheels because the default PyPI wheel can miss sm_61, `htdemucs_6s` as the safe separator, `--song-type solo_piano` to skip separation).
 
 ### 3. Practice Player PWA (`piano-practice-pwa/`)
 - **`Piano Only` vs `Song + Piano`** toggle right in the top bar (Songscription.ai-style).

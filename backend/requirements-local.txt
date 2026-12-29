@@ -1,0 +1,31 @@
+# IvoryPrep local backend — Python packages
+#
+# Install torch FIRST with the CUDA wheels that support a GTX 1080 (Pascal,
+# compute capability 6.1). The default PyPI wheel may not include sm_61:
+#
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118
+#
+# Then install the rest:
+#
+#   pip install -r backend/requirements-local.txt
+#
+# You also need two executables on PATH (not pip packages):
+#   ffmpeg      - audio decode/encode         (winget install Gyan.FFmpeg)
+#   transkun    - comes from the pip package below
+#   cloudflared - only for --tunnel           (winget install Cloudflare.cloudflared)
+
+numpy
+scipy
+librosa
+soundfile
+pretty_midi
+transkun
+demucs
+yt-dlp
+fastapi
+uvicorn
+python-multipart
+pydantic
+
+# Optional: ByteDance piano transcription (MODEL=bytedance / hybrid)
+# piano_transcription_inference
