@@ -15,6 +15,9 @@ REM    * Starts the server and opens http://localhost:8000 for you.
 REM ===================================================================
 cd /d "%~dp0"
 
+REM Keep model weights (and the ByteDance checkpoint) inside the repo folder.
+set "IVORYPREP_MODEL_DIR=%CD%\backend\models"
+
 echo.
 echo   IvoryPrep local backend
 echo   -----------------------
@@ -171,6 +174,15 @@ if "%MODE%"=="safe" (
     echo         .venv\Scripts\python -c "import piano_transcription_inference"
   ) else (
     echo   ByteDance engine ready.
+    echo   Fetching the 165 MB piano checkpoint now ^(one time^) so your first song
+    echo   does not sit at a download screen.
+    pushd backend
+    python -c "import ivoryprep_pipeline as P; P.ensure_bytedance_checkpoint()"
+    popd
+    if errorlevel 1 (
+      echo   [i] Checkpoint not downloaded ^(offline?^) - the server will retry on the
+      echo       first song, with progress in this window.
+    )
   )
 )
 
