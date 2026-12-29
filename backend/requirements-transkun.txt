@@ -1,0 +1,9 @@
+# Transkun V2 engine (best piano accuracy).
+#
+# Requires Python 3.11 or 3.12: its 'ncls' dependency ships prebuilt wheels only
+# for those versions. On 3.13+ pip would try to compile ncls and fail with
+# "Microsoft Visual C++ 14.0 or greater is required".
+#
+# The local server falls back to the ByteDance engine when this is absent, so
+# installing it is optional.
+transkun

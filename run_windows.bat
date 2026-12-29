@@ -3,13 +3,15 @@ REM ===================================================================
 REM  IvoryPrep - one-click local backend (Windows)
 REM
 REM  Double-click this file.
-REM    * Repairs/installs the Python packages on every run (fast when fine).
+REM    * Picks a Python that has prebuilt wheels (3.12 or 3.11).
+REM      Python 3.13+ would need Microsoft C++ Build Tools to compile
+REM      'ncls' (a transkun dependency), so we avoid it.
+REM    * If you only have 3.13/3.14 but torch already works there, it
+REM      keeps that environment and uses the ByteDance engine instead
+REM      of downloading torch again.
+REM    * Repairs/installs packages on every run (fast when fine).
 REM    * Builds the player if dist\ is missing (needs Node.js).
 REM    * Starts the server and opens http://localhost:8000 for you.
-REM
-REM  PC ONLY: nothing else to do - the browser window that opens is the
-REM           app, already connected to this server.
-REM  PHONE:   use the "HTTPS URL" it prints (needs cloudflared).
 REM ===================================================================
 cd /d "%~dp0"
 
@@ -19,35 +21,116 @@ echo   -----------------------
 
 where python >nul 2>nul
 if errorlevel 1 (
-  echo   [x] Python not found on PATH.
-  echo       Install Python 3.11 from python.org and tick "Add python.exe to PATH".
+  where py >nul 2>nul
+  if errorlevel 1 (
+    echo   [x] No Python found. Install Python 3.12 from python.org
+    echo       and tick "Add python.exe to PATH", then run this file again.
+    echo.
+    pause
+    exit /b 1
+  )
+)
+
+set "MODE=full"
+set "PYEXE="
+
+REM ---------- 1. Which Python? ----------
+if exist ".venv\Scripts\python.exe" (
+  ".venv\Scripts\python.exe" -c "import sys;raise SystemExit(0 if sys.version_info[:2] in ((3,11),(3,12)) else 1)" >nul 2>nul
+  if not errorlevel 1 (
+    echo   Using existing .venv ^(supported Python^).
+    goto :venv_ready
+  )
+  ".venv\Scripts\python.exe" -c "import torch" >nul 2>nul
+  if not errorlevel 1 (
+    echo   Existing .venv is on Python 3.13+ but torch already works there.
+    echo   Keeping it and using the ByteDance engine ^(no big re-download^).
+    set "MODE=safe"
+    goto :venv_ready
+  )
+  echo   Existing .venv uses a Python version without prebuilt wheels - recreating.
+  rmdir /s /q .venv
+)
+
+where py >nul 2>nul
+if not errorlevel 1 (
+  py -3.12 -c "import sys" >nul 2>nul
+  if not errorlevel 1 (
+    set "PYEXE=py -3.12"
+    goto :make_venv
+  )
+  py -3.11 -c "import sys" >nul 2>nul
+  if not errorlevel 1 (
+    set "PYEXE=py -3.11"
+    goto :make_venv
+  )
+)
+
+python -c "import sys;raise SystemExit(0 if sys.version_info[:2] in ((3,11),(3,12)) else 1)" >nul 2>nul
+if not errorlevel 1 (
+  set "PYEXE=python"
+  goto :make_venv
+)
+
+echo.
+echo   [!] No Python 3.11/3.12 found.
+echo       The best engine ^(Transkun V2^) needs one, because its 'ncls'
+echo       dependency only ships prebuilt wheels for 3.11 and 3.12.
+echo.
+set "INSTALLPY="
+set /p "INSTALLPY=  Install Python 3.12 now with winget? [y/N] "
+if /i not "%INSTALLPY%"=="y" (
+  echo.
+  echo   Nothing changed. Install Python 3.12 from python.org and re-run this file.
   echo.
   pause
   exit /b 1
 )
-
-REM ---------- 1. Python environment ----------
-REM NOTE: never skip this just because .venv exists. A half-finished install
-REM (torch done, the rest missing) is exactly how "No module named fastapi"
-REM happened before. pip is idempotent, so re-running is cheap when it is fine.
-if not exist ".venv\Scripts\python.exe" (
-  echo   Creating .venv ...
-  python -m venv .venv || goto :fail
+winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
+where py >nul 2>nul
+py -3.12 -c "import sys" >nul 2>nul
+if errorlevel 1 (
+  echo.
+  echo   [x] winget did not make Python 3.12 available in this window.
+  echo       Close this window, open a new one and run this file again.
+  echo.
+  pause
+  exit /b 1
 )
+set "PYEXE=py -3.12"
 
+:make_venv
+echo   Creating .venv with %PYEXE% ...
+%PYEXE% -m venv .venv || goto :fail
+
+:venv_ready
+if not exist ".venv\Scripts\python.exe" goto :fail
 call ".venv\Scripts\activate.bat" || goto :fail
 python -m pip install --upgrade pip --quiet
 
+REM ---------- 2. torch ----------
 python -c "import torch" >nul 2>nul
 if errorlevel 1 (
   echo   Installing torch with CUDA 11.8 wheels ^(GTX 10-series / Pascal^).
-  echo   This is a few GB - the first run takes a while. Be patient.
+  echo   A few GB - the first run takes a while. Be patient.
   python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118 || goto :fail
 )
 
-echo   Checking the pipeline packages ^(numpy, fastapi, librosa, transkun, demucs...^)
+REM ---------- 3. pipeline packages (never needs a C++ compiler) ----------
+echo   Checking the pipeline packages ^(numpy, fastapi, librosa, demucs...^)
 python -m pip install -r backend\requirements-local.txt --quiet || goto :fail
 
+REM ---------- 4. Transkun V2 (optional, needs Python 3.11/3.12) ----------
+if "%MODE%"=="full" (
+  echo   Installing the Transkun V2 engine...
+  python -m pip install -r backend\requirements-transkun.txt --quiet
+  if errorlevel 1 (
+    echo   [!] Transkun could not be installed - using the ByteDance engine instead.
+    set "MODE=safe"
+  )
+)
+
+REM ---------- 5. verify ----------
 python -c "import numpy, fastapi, uvicorn, librosa, pretty_midi, imageio_ffmpeg" >nul 2>nul
 if errorlevel 1 (
   echo.
@@ -60,40 +143,39 @@ if errorlevel 1 (
   exit /b 1
 )
 
-REM A package in requirements-local.txt can quietly replace the CUDA torch build with
-REM the CPU one. If that happened, put the CUDA wheels back once and re-check.
-python -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)"
+if "%MODE%"=="full" (
+  python -c "import shutil;raise SystemExit(0 if shutil.which('transkun') else 1)" >nul 2>nul
+  if errorlevel 1 (
+    echo   [!] Transkun is installed but its 'transkun' command is not on PATH.
+    echo       Falling back to the ByteDance engine.
+    set "MODE=safe"
+  )
+)
+
+if "%MODE%"=="safe" (
+  python -c "import piano_transcription_inference" >nul 2>nul
+  if errorlevel 1 (
+    echo   Installing the ByteDance piano engine...
+    python -m pip install piano-transcription-inference --quiet || goto :fail
+  )
+)
+
+REM A package can quietly replace the CUDA torch build with the CPU one.
+python -c "import torch;raise SystemExit(0 if torch.cuda.is_available() else 1)"
 if errorlevel 1 (
   echo   [i] torch can't see the GPU right now - repairing the CUDA build once.
   python -m pip install --force-reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu118 || goto :fail
 )
+python -c "import torch;print('  GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU only')"
 
-python -c "import torch; print('  GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU only')"
-python -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)"
-if errorlevel 1 (
-  echo.
-  echo   [warn] Still CPU only. Transcription works but is slow. Check the GPU driver,
-  echo          and that this is the .venv python: .venv\Scripts\python -c "import torch"
-  echo.
-)
-
-REM ffmpeg: serve.py bundles one from the imageio-ffmpeg wheel if nothing is on PATH.
-where ffmpeg >nul 2>nul
-if errorlevel 1 (
-  echo   [i] No system ffmpeg - the bundled one will be used automatically.
-  echo       ^(Optional: winget install Gyan.FFmpeg for the system build.^)
-  echo.
-)
-
-REM ---------- 2. Build the player if it isn't built ----------
+REM ---------- 6. Player ----------
 if not exist "piano-practice-pwa\dist\index.html" (
   where npm >nul 2>nul
   if errorlevel 1 (
-    echo   [i] The player isn't built and Node.js is missing, so the server will run
-    echo       without it. Two options:
-    echo         * install Node.js from https://nodejs.org and run this file again, or
-    echo         * open https://towntreasuregroceries.github.io/ivoryprep/ and paste
-    echo           the URL printed below into its Server URL box.
+    echo   [i] Player not built and Node.js missing - the server runs without it.
+    echo       Install Node.js from https://nodejs.org and re-run, or open
+    echo       https://towntreasuregroceries.github.io/ivoryprep/ and paste the URL
+    echo       printed below into its Server URL box.
     echo.
   ) else (
     echo   Building the player once ^(npm install + build^)...
@@ -106,24 +188,25 @@ if not exist "piano-practice-pwa\dist\index.html" (
   )
 )
 
-REM ---------- 3. Start the server ----------
-set APP_ARG=
-if exist "piano-practice-pwa\dist\index.html" set APP_ARG=--app piano-practice-pwa\dist
+REM ---------- 7. Start ----------
+set "APP_ARG="
+set "OPEN_ARG="
+if exist "piano-practice-pwa\dist\index.html" (
+  set "APP_ARG=--app piano-practice-pwa\dist"
+  set "OPEN_ARG=--open"
+)
 
-set OPEN_ARG=
-if exist "piano-practice-pwa\dist\index.html" set OPEN_ARG=--open
-
-set TUNNEL_ARG=
+set "TUNNEL_ARG="
 where cloudflared >nul 2>nul
 if errorlevel 1 (
   echo   [i] cloudflared not installed - no phone URL this run. PC only is unaffected.
   echo       For the phone later: winget install Cloudflare.cloudflared
   echo.
 ) else (
-  set TUNNEL_ARG=--tunnel
+  set "TUNNEL_ARG=--tunnel"
 )
 
-echo   Starting. Keep this window open while you practise.
+echo   Engine: %MODE% mode. Keep this window open while you practise.
 echo.
 python backend\serve.py %TUNNEL_ARG% %APP_ARG% %OPEN_ARG% %*
 echo.

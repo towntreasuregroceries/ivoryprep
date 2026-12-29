@@ -12,7 +12,7 @@
 # You also need two executables on PATH (not pip packages):
 #   ffmpeg      - audio decode/encode         (auto-supplied by imageio-ffmpeg,
 #                                             or winget install Gyan.FFmpeg)
-#   transkun    - comes from the pip package below
+#   transkun    - from requirements-transkun.txt (Python 3.11/3.12 only)
 #   cloudflared - only for --tunnel           (winget install Cloudflare.cloudflared)
 
 numpy
@@ -20,7 +20,6 @@ scipy
 librosa
 soundfile
 pretty_midi
-transkun
 demucs
 yt-dlp
 imageio-ffmpeg
@@ -29,5 +28,6 @@ uvicorn
 python-multipart
 pydantic
 
-# Optional: ByteDance piano transcription (MODEL=bytedance / hybrid)
-# piano_transcription_inference
+# Fallback piano engine: pure-python wheels, no C++ compiler needed.
+# Used automatically when Transkun V2 is unavailable (see requirements-transkun.txt).
+piano-transcription-inference
