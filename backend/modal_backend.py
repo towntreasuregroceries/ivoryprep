@@ -733,7 +733,7 @@ def _gemini_edit_plan(
 ) -> dict | None:
     """Translate a plain-English practice edit into a validated symbolic plan.
 
-    This is the "Annie"-style assistant: the model never touches audio and never
+    Optional server-side "Tony" planner: the model never touches audio and never
     returns note data — only a small, whitelisted plan the client applies locally
     (so every change lands on the client's undo stack). Returns None when Gemini
     is unavailable, so callers can fall back to the client-side parser.
@@ -757,7 +757,7 @@ def _gemini_edit_plan(
     selection = selected_ids[:400]
 
     prompt = (
-        "You are Annie, a piano-score editing assistant inside IvoryPrep. "
+        "You are Tony, a piano-score editing assistant inside IvoryPrep. "
         "Translate the user's instruction into a STRICT JSON edit plan. "
         "Allowed fields only: "
         '{"dSemitones": int (-24..24), "dBeats": number (-8..8), "resizeBeats": number (-2..4), '
@@ -2080,7 +2080,10 @@ def fastapi_app():
 
     @web_app.post("/edit-notes")
     def edit_notes(req: EditNotesRequest):
-        """Annie-style natural-language score edits (symbolic only, no audio).
+        """Optional server-side score edits (symbolic only, no audio).
+
+        Not used by the shipped player: Tony runs fully on-device in the PWA.
+        Kept for anyone who wants an LLM-backed planner on their own deployment.
 
         Returns a validated edit plan the client applies to its own note list, so
         every assistant change is undoable in the player. 503 when no Gemini key
@@ -2132,6 +2135,7 @@ def fastapi_app():
             "bsRoformer": True,
             "geminiPolish": bool(os.getenv("GEMINI_API_KEY", "").strip()),
             "annieEdits": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+            "tonyEdits": bool(os.getenv("GEMINI_API_KEY", "").strip()),
             "modes": ["auto", "full_band", "full_mix", "solo_piano"],
             "separators": ["auto", "htdemucs_6s", "bs_roformer_sw"],
         }

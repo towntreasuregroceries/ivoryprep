@@ -418,12 +418,12 @@ body,
   cursor: not-allowed;
 }
 
-.annie-form {
+.tony-form {
   display: flex;
   gap: 6px;
 }
 
-.annie-input {
+.tony-input {
   flex: 1;
   min-width: 0;
   padding: 6px 8px;
@@ -434,13 +434,47 @@ body,
   font-size: 11.5px;
 }
 
-.annie-input:focus {
+.tony-input:focus {
   outline: none;
   border-color: rgba(45, 212, 191, 0.55);
 }
 
-.annie-status {
+.tony-status {
   color: #5eead4;
+}
+
+.tony-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tony-chip {
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.tony-chip:hover {
+  border-color: rgba(45, 212, 191, 0.5);
+  color: #5eead4;
+}
+
+.local-badge {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #6ee7b7;
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.3);
 }
 
 .note-col.clickable {
@@ -1140,6 +1174,79 @@ body,
 .import-dropzone span {
   font-size: 11px;
   color: var(--muted);
+}
+
+/* Zero-cost import hero + optional-server disclosure + drawer Tony */
+.import-dropzone.primary {
+  padding: 14px 12px;
+  border-width: 1.5px;
+  background: rgba(20, 184, 166, 0.14);
+  border-color: rgba(45, 212, 191, 0.75);
+}
+
+.import-dropzone.primary strong {
+  font-size: 13px;
+}
+
+.import-dropzone.busy {
+  opacity: 0.75;
+  cursor: progress;
+}
+
+.bundle-hint-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: -6px 0 14px;
+}
+
+.bundle-hint {
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.server-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  margin: 4px 0 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.server-toggle span {
+  flex: 1;
+}
+
+.server-toggle.open {
+  color: var(--text);
+  border-color: rgba(45, 212, 191, 0.35);
+}
+
+.server-caret {
+  transition: transform 0.15s ease;
+}
+
+.server-caret.open {
+  transform: rotate(90deg);
+}
+
+.tony-form.drawer {
+  margin-bottom: 6px;
+}
+
+.tony-form.drawer .tony-input {
+  padding: 8px 10px;
+  font-size: 12px;
 }
 
 .drawer-section-title {

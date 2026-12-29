@@ -3,7 +3,6 @@ import {
   ArrowDown,
   ArrowUp,
   Gauge,
-  Loader2,
   Pencil,
   Redo2,
   Sparkles,
@@ -14,6 +13,7 @@ import {
 import type { Hand } from '../types/music';
 import type { MeterOption, TempoOctave } from '../music/songView';
 import { METER_OPTIONS } from '../music/songView';
+import { TONY_EXAMPLES } from '../music/tony';
 
 interface ScoreInspectorProps {
   /* Raw ⇄ Arranged */
@@ -49,12 +49,12 @@ interface ScoreInspectorProps {
   timeSignature: [number, number];
   barCount: number;
 
-  /* Annie */
-  annieValue: string;
-  onAnnieValue: (next: string) => void;
-  onAnnieSubmit: (e: React.FormEvent) => void;
-  annieBusy: boolean;
-  annieStatus: string | null;
+  /* Tony (local, on-device) */
+  tonyValue: string;
+  onTonyValue: (next: string) => void;
+  onTonySubmit: (e: React.FormEvent) => void;
+  onTonyExample: (instruction: string) => void;
+  tonyStatus: string | null;
 }
 
 export const ScoreInspector: React.FC<ScoreInspectorProps> = ({
@@ -85,11 +85,11 @@ export const ScoreInspector: React.FC<ScoreInspectorProps> = ({
   effectiveBpm,
   timeSignature,
   barCount,
-  annieValue,
-  onAnnieValue,
-  onAnnieSubmit,
-  annieBusy,
-  annieStatus,
+  tonyValue,
+  onTonyValue,
+  onTonySubmit,
+  onTonyExample,
+  tonyStatus,
 }) => {
   const compound = timeSignature[1] === 8 && timeSignature[0] % 3 === 0;
 
@@ -217,24 +217,34 @@ export const ScoreInspector: React.FC<ScoreInspectorProps> = ({
         )}
       </section>
 
-      {/* Annie */}
+      {/* Tony — local only: no server, no API key, no cost */}
       <section className="inspector-block">
         <div className="inspector-title">
-          <Sparkles size={13} /> Ask Annie
+          <Sparkles size={13} /> Ask Tony
+          <span className="local-badge" title="Runs entirely on this device — no server, no API key">
+            offline
+          </span>
         </div>
-        <form className="annie-form" onSubmit={onAnnieSubmit}>
+        <form className="tony-form" onSubmit={onTonySubmit}>
           <input
-            className="annie-input"
-            value={annieValue}
-            onChange={(e) => onAnnieValue(e.target.value)}
+            className="tony-input"
+            value={tonyValue}
+            onChange={(e) => onTonyValue(e.target.value)}
             placeholder='e.g. "drop the left hand an octave"'
             aria-label="Describe the edit you want"
           />
-          <button type="submit" className="mini-btn accent" disabled={annieBusy || !annieValue.trim()}>
-            {annieBusy ? <Loader2 size={13} className="spin" /> : 'Apply'}
+          <button type="submit" className="mini-btn accent" disabled={!tonyValue.trim()}>
+            Apply
           </button>
         </form>
-        {annieStatus && <p className="inspector-hint annie-status">{annieStatus}</p>}
+        <div className="tony-chips">
+          {TONY_EXAMPLES.map((ex) => (
+            <button key={ex} type="button" className="tony-chip" onClick={() => onTonyExample(ex)}>
+              {ex}
+            </button>
+          ))}
+        </div>
+        {tonyStatus && <p className="inspector-hint tony-status">{tonyStatus}</p>}
       </section>
 
       {/* Tempo & meter */}

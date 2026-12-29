@@ -19,6 +19,7 @@ import {
   RotateCcw,
   Settings2,
   SlidersHorizontal,
+  Sparkles,
   Upload,
   Volume2,
   VolumeX,
@@ -39,12 +40,8 @@ import { stemPlayer, type StemSlot } from './music/stemAudioPlayer';
 import { parseMidiFile } from './music/midiParser';
 import { computeSongFingerings } from './music/fingering';
 import { useSongHistory } from './music/useSongHistory';
-import {
-  applyAnniePlan,
-  parseAnnieLocally,
-  requestAnniePlan,
-  type AnniePlan,
-} from './music/annie';
+import { applyTonyPlan, parseTonyLocally, TONY_EXAMPLES } from './music/tony';
+import { classifyBundle, readZipFiles } from './music/zipImport';
 import { SongLibraryRail } from './components/SongLibraryRail';
 import { ScoreInspector } from './components/ScoreInspector';
 import {
@@ -96,7 +93,9 @@ const DEFAULT_MIX: StemMix = {
 };
 
 const BACKEND_URL_KEY = 'ivoryprep_backend_url_v2';
-const DEFAULT_BACKEND_URL = 'https://towntreasuregroceries--ivoryprep-transcriber-fastapi-app.us-east.modal.run';
+// Zero-cost default: no server. Importing a Colab bundle needs no backend at all;
+// the live server is an optional extra you can point at in Advanced.
+const DEFAULT_BACKEND_URL = '';
 const BACKEND_ACTIONS_URL =
   'https://github.com/towntreasuregroceries/ivoryprep/actions/workflows/deploy-modal.yml';
 const COLAB_URL =
@@ -218,10 +217,12 @@ export function App() {
   const [editMode, setEditMode] = useState(false);
   const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set());
   const [editedSongIds, setEditedSongIds] = useState<Set<string>>(new Set());
-  // Annie (natural-language edits)
-  const [annieValue, setAnnieValue] = useState('');
-  const [annieBusy, setAnnieBusy] = useState(false);
-  const [annieStatus, setAnnieStatus] = useState<string | null>(null);
+  // Tony (local, on-device natural-language edits — no server, no API key)
+  const [tonyValue, setTonyValue] = useState('');
+  const [tonyStatus, setTonyStatus] = useState<string | null>(null);
+  // Optional live-server tools stay collapsed unless you ask for them
+  const [showServerTools, setShowServerTools] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
   const [transpose, setTranspose] = useState(0);
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('song-plus-piano');
@@ -337,10 +338,11 @@ export function App() {
     }
   }, [backendUrl]);
 
-  // Probe the backend once on load and whenever the URL changes
+  // Probe the optional backend only when one is actually configured
   useEffect(() => {
+    if (!backendUrl.trim()) return;
     void checkBackendHealth();
-  }, [checkBackendHealth]);
+  }, [checkBackendHealth, backendUrl]);
 
   const parsedYt = useMemo(() => parseYouTubeLink(ytInput), [ytInput]);
   const isDefaultModalBackend = backendUrl.trim().replace(/\/+$/, '') === DEFAULT_BACKEND_URL;
@@ -981,43 +983,43 @@ export function App() {
     history,
   ]);
 
-  const handleAnnieSubmit = async (e: React.FormEvent) => {
+  // Tony: local-only instruction parser. No fetch, no key, no cost.
+  const handleTonySubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const instruction = annieValue.trim();
+    const instruction = tonyValue.trim();
     if (!instruction) return;
-    setAnnieBusy(true);
-    setAnnieStatus(null);
     const selectionIds = Array.from(selectedNoteIds);
-    try {
-      let plan: AnniePlan | null = null;
-      let engine: 'gemini' | 'local' = 'gemini';
-      let remoteError: unknown = null;
-      try {
-        plan = await requestAnniePlan(backendUrl, { instruction, song, selectedIds: selectionIds });
-      } catch (err) {
-        remoteError = err;
-        plan = parseAnnieLocally(instruction);
-        engine = 'local';
-      }
-      if (!plan) {
-        throw remoteError instanceof Error
-          ? remoteError
-          : new Error(
-              'I could not turn that into an edit. Try "transpose up 2", "delete bar 8", "left hand", or "quantize to 1/16".'
-            );
-      }
-      const result = applyAnniePlan(song, plan, selectionIds);
-      history.commitSong(activeSongId, () => result.song);
-      setEditedSongIds((prev) => new Set(prev).add(activeSongId));
-      setAnnieStatus(
-        `${plan.explanation || result.applied.join(' · ') || 'Applied'}${engine === 'local' ? ' · local rules' : ''}`
+
+    const plan = parseTonyLocally(instruction);
+    if (!plan) {
+      setTonyStatus(
+        'I did not catch that. Try: “drop the left hand an octave”, “delete bar 8”, “quantize to 1/16”, “merge” or “softer”.'
       );
-      setAnnieValue('');
-    } catch (err) {
-      setAnnieStatus(err instanceof Error ? err.message : 'Annie could not apply that.');
-    } finally {
-      setAnnieBusy(false);
+      return;
     }
+    const result = applyTonyPlan(song, plan, selectionIds);
+    if (result.applied.length === 0) {
+      setTonyStatus('That had no effect on the current score — select some notes first.');
+      return;
+    }
+    history.commitSong(activeSongId, () => result.song);
+    setEditedSongIds((prev) => new Set(prev).add(activeSongId));
+    setTonyStatus(plan.explanation ?? result.applied.join(' · '));
+    setTonyValue('');
+  };
+
+  const runTonyExample = (instruction: string) => {
+    const selectionIds = Array.from(selectedNoteIds);
+    const plan = parseTonyLocally(instruction);
+    if (!plan) return;
+    const result = applyTonyPlan(song, plan, selectionIds);
+    if (result.applied.length === 0) {
+      setTonyStatus('That had no effect on the current score — select notes first, or pick another bar.');
+      return;
+    }
+    history.commitSong(activeSongId, () => result.song);
+    setEditedSongIds((prev) => new Set(prev).add(activeSongId));
+    setTonyStatus(plan.explanation ?? result.applied.join(' · '));
   };
 
   const handleRemoveSong = (id: string) => {
@@ -1064,6 +1066,73 @@ export function App() {
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to import file.');
+    }
+  };
+
+  // Zero-cost import: one ZIP (or multi-select) from Colab -> score + audio + stems
+  const handleImportBundle = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (picked.length === 0) return;
+    setImportBusy(true);
+    try {
+      const files: File[] = [];
+      for (const f of picked) {
+        if (/\.zip$/i.test(f.name)) files.push(...(await readZipFiles(f)));
+        else files.push(f);
+      }
+      if (files.length === 0) throw new Error('Nothing to import in that selection.');
+
+      const bundle = classifyBundle(files);
+      if (!bundle.score) {
+        throw new Error(
+          'No song .json or .mid found. Pick the Colab ZIP, or select the .json/.mid together with the audio.'
+        );
+      }
+
+      let imported: SongData;
+      if (/\.json$/i.test(bundle.score.name)) {
+        const data = JSON.parse(await bundle.score.text()) as SongData;
+        if (!Array.isArray(data.notes) || typeof data.bpm !== 'number') {
+          throw new Error('That .json does not match the IvoryPrep SongData schema.');
+        }
+        imported = { ...data, id: data.id || `gig-${Date.now()}`, source: 'gig-pack' };
+      } else {
+        imported = await parseMidiFile(bundle.score);
+      }
+
+      // Load audio first so the per-song buffer is stored before the song mounts
+      let bandName: string | null = null;
+      if (bundle.band) {
+        const info = await stemPlayer.loadStemFile('band', bundle.band);
+        bandName = info.name;
+        const buf = stemPlayer.getStemBuffer('band');
+        if (buf) songAudioBuffersRef.current.set(imported.id, { buffer: buf, name: info.name });
+      }
+      let pianoName: string | null = null;
+      if (bundle.piano) {
+        const info = await stemPlayer.loadStemFile('piano', bundle.piano);
+        pianoName = info.name;
+      }
+
+      setStemNames({ piano: pianoName, band: bandName });
+      setSongs((prev) => [imported, ...prev]);
+      setActiveSongId(imported.id);
+      setPlaybackMode('song-plus-piano');
+      setShowSetlist(false);
+      const extras = [
+        bandName ? 'audio' : null,
+        pianoName ? 'piano stem' : null,
+      ].filter(Boolean);
+      showToast(
+        `Imported ${imported.title}: ${imported.notes.length} notes${
+          extras.length > 0 ? ` + ${extras.join(' + ')}` : ''
+        }`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to import that bundle.');
+    } finally {
+      setImportBusy(false);
     }
   };
 
@@ -1666,7 +1735,7 @@ export function App() {
         </div>
       </footer>
 
-      {/* Right inspector: arrangement, editing, Annie, tempo & meter */}
+      {/* Right inspector: arrangement, editing, Tony, tempo & meter */}
       <ScoreInspector
         arrangement={arrangement}
         onArrangement={(next) => {
@@ -1702,11 +1771,11 @@ export function App() {
         effectiveBpm={viewSong.bpm}
         timeSignature={viewSong.timeSignature}
         barCount={Math.max(1, Math.ceil(viewSong.totalBeats / getBeatsPerBar(viewSong.timeSignature)))}
-        annieValue={annieValue}
-        onAnnieValue={setAnnieValue}
-        onAnnieSubmit={handleAnnieSubmit}
-        annieBusy={annieBusy}
-        annieStatus={annieStatus}
+        tonyValue={tonyValue}
+        onTonyValue={setTonyValue}
+        onTonySubmit={handleTonySubmit}
+        onTonyExample={runTonyExample}
+        tonyStatus={tonyStatus}
       />
 
       {/* Stem Mixer Popover */}
@@ -1817,6 +1886,102 @@ export function App() {
               </button>
             </div>
 
+            {/* Zero-cost path: everything comes from the free Colab notebook */}
+            <div className="drawer-section-title">Import from Colab (free)</div>
+            <label className={`import-dropzone primary ${importBusy ? 'busy' : ''}`}>
+              {importBusy ? <Loader2 size={18} className="spin" /> : <Upload size={18} />}
+              <div>
+                <strong>{importBusy ? 'Unpacking…' : 'Drop the Colab ZIP (or pick files)'}</strong>
+                <span>
+                  One drop loads score + original audio + piano stem. No server, no key, no cost —
+                  works offline once imported.
+                </span>
+              </div>
+              <input
+                type="file"
+                accept=".zip,.json,.mid,.midi,audio/*,.mp3,.wav,.m4a,.flac,.ogg"
+                multiple
+                hidden
+                disabled={importBusy}
+                onChange={handleImportBundle}
+              />
+            </label>
+            <div className="bundle-hint-row">
+              <a
+                className="copy-btn"
+                href={COLAB_URL}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <ExternalLink size={12} /> Open the free Colab notebook
+              </a>
+              <span className="bundle-hint">
+                In Colab: run the pipeline, then download the output folder as a ZIP.
+              </span>
+            </div>
+
+            {/* Individual files, or attach audio to an already loaded score */}
+            {/* Tony is also available here so it works on phones, where the
+                inspector column is hidden. Same local engine, same undo history. */}
+            <div className="drawer-section-title">
+              <Sparkles size={15} /> Ask Tony (offline edits)
+            </div>
+            <form className="tony-form drawer" onSubmit={handleTonySubmit}>
+              <input
+                className="tony-input"
+                value={tonyValue}
+                onChange={(e) => setTonyValue(e.target.value)}
+                placeholder={
+                  selectedNoteIds.size > 0
+                    ? `${selectedNoteIds.size} notes selected — tell Tony what to change`
+                    : 'e.g. "remove grace notes" or "drop the left hand an octave"'
+                }
+                aria-label="Describe the score edit you want"
+              />
+              <button type="submit" className="mini-btn accent" disabled={!tonyValue.trim()}>
+                Apply
+              </button>
+            </form>
+            <div className="tony-chips">
+              {TONY_EXAMPLES.map((ex) => (
+                <button key={ex} type="button" className="tony-chip" onClick={() => runTonyExample(ex)}>
+                  {ex}
+                </button>
+              ))}
+            </div>
+            {tonyStatus && <p className="inspector-hint tony-status">{tonyStatus}</p>}
+
+            <div className="drawer-section-title">…or load files one by one</div>
+            <label className="import-dropzone">
+              <Upload size={16} />
+              <div>
+                <strong>1. Import Song (.json or .mid)</strong>
+                <span>From Colab ZIP or any accurate MIDI file</span>
+              </div>
+              <input type="file" accept=".json,.mid,.midi" hidden onChange={handleImportGigPackOrMidi} />
+            </label>
+            <label className="import-dropzone">
+              <FileAudio size={16} />
+              <div>
+                <strong>2. Attach original.mp3 (backing only)</strong>
+                <span>{stemNames.band ? `Attached: ${stemNames.band}` : 'Plays synced with transpose (-6 to +6 st)'}</span>
+              </div>
+              <input type="file" accept="audio/*,.mp3,.wav,.m4a" hidden onChange={(e) => handleLoadStem('band', e)} />
+            </label>
+
+            {/* Optional live server (YouTube links, direct upload). Collapsed by
+                default so the zero-cost import path is front and centre. */}
+            <button
+              type="button"
+              className={`server-toggle ${showServerTools ? 'open' : ''}`}
+              onClick={() => setShowServerTools((v) => !v)}
+            >
+              <Settings2 size={13} />
+              <span>Advanced: live server transcription (optional, paid)</span>
+              <ChevronRight size={14} className={`server-caret ${showServerTools ? 'open' : ''}`} />
+            </button>
+            {showServerTools && (
+              <>
             {/* 1. Audio Source Type */}
             <div className="segmented" style={{ marginBottom: 8, width: '100%' }} role="group" aria-label="Audio Source Type">
               <button
@@ -1886,25 +2051,6 @@ export function App() {
                 </div>
               </div>
             )}
-
-            {/* 2. Import Accurate Song (.json / .mid) & Attach Original MP3 */}
-            <div className="drawer-section-title">Load Into Player</div>
-            <label className="import-dropzone">
-              <Upload size={16} />
-              <div>
-                <strong>1. Import Song (.json or .mid)</strong>
-                <span>From Colab ZIP or any accurate MIDI file</span>
-              </div>
-              <input type="file" accept=".json,.mid,.midi" hidden onChange={handleImportGigPackOrMidi} />
-            </label>
-            <label className="import-dropzone">
-              <FileAudio size={16} />
-              <div>
-                <strong>2. Attach original.mp3 (backing only)</strong>
-                <span>{stemNames.band ? `Attached: ${stemNames.band}` : 'Plays synced with transpose (-6 to +6 st)'}</span>
-              </div>
-              <input type="file" accept="audio/*,.mp3,.wav,.m4a" hidden onChange={(e) => handleLoadStem('band', e)} />
-            </label>
 
             {/* 3. Optional YouTube Link via Live Colab Backend */}
             <div className="drawer-section-title">
@@ -2049,6 +2195,9 @@ export function App() {
                   Must be a live API endpoint (not a <code>colab.research.google.com</code> webpage link).
                 </p>
               </div>
+            )}
+
+              </>
             )}
 
             <div className="drawer-section-title">Songs</div>
