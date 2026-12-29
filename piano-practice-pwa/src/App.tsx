@@ -5,6 +5,7 @@ import {
   Copy,
   ExternalLink,
   FileAudio,
+  Gauge,
   Headphones,
   ListMusic,
   Loader2,
@@ -31,6 +32,13 @@ import { stemPlayer, type StemSlot } from './music/stemAudioPlayer';
 import { parseMidiFile } from './music/midiParser';
 import { computeSongFingerings } from './music/fingering';
 import { beatToSec, noteStartSec, secToBeat } from './music/timing';
+import {
+  buildEffectiveSong,
+  effectiveBeatScale,
+  METER_OPTIONS,
+  type MeterOption,
+  type TempoOctave,
+} from './music/songView';
 import {
   ALL_KEY_PCS,
   formatChordSymbol,
@@ -131,15 +139,31 @@ export function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentBeat, setCurrentBeat] = useState(0);
   const [tempoScale, setTempoScale] = useState(1.0);
+  // Tempo-octave safety valve: ×0.5 / ×2 correct 2x/0.5x auto-tempo errors
+  // (e.g. 136 BPM detected when the true tempo is 71) without re-transcribing.
+  const [tempoOctave, setTempoOctave] = useState<TempoOctave>(1);
+  // Meter override: re-groups bar lines & re-quantizes the beat grid in TS.
+  const [meterOverride, setMeterOverride] = useState<MeterOption>('auto');
   const [transpose, setTranspose] = useState(0);
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('song-plus-piano');
   const [keyboardRange, setKeyboardRange] = useState<KeyboardRange>('fit');
   const [loopEnabled, setLoopEnabled] = useState(false);
-  const [loopStartBeat, setLoopStartBeat] = useState(0);
-  const [loopEndBeat, setLoopEndBeat] = useState(8);
+  // Loop A/B bounds are stored in exact audio seconds so they stay correct when
+  // the tempo-octave / meter overrides change the beat domain.
+  const [loopStartSec, setLoopStartSec] = useState(0);
+  const [loopEndSec, setLoopEndSec] = useState(0);
   const [showFingerings, setShowFingerings] = useState(true);
   const [mix, setMix] = useState<StemMix>(DEFAULT_MIX);
+
+  // Effective song: applies the tempo-octave (×0.5/×2) and meter-override safety
+  // valves. All rendering, scheduling, and the metronome read this so bar lines,
+  // beats, and BPM re-group instantly without re-transcribing. Exact audio seconds
+  // on notes are preserved, so playback never drifts from original.mp3.
+  const viewSong = useMemo(
+    () => buildEffectiveSong(song, { tempoOctave, meter: meterOverride }),
+    [song, tempoOctave, meterOverride]
+  );
 
   const [showMixer, setShowMixer] = useState(false);
   const [showSetlist, setShowSetlist] = useState(false);
@@ -205,10 +229,41 @@ export function App() {
   const transposeRef = useRef(transpose);
   transposeRef.current = transpose;
   const tempoScaleRef = useRef(tempoScale);
-  const songRef = useRef(song);
-  songRef.current = song;
-  const loopRef = useRef({ enabled: loopEnabled, start: loopStartBeat, end: loopEndBeat });
-  loopRef.current = { enabled: loopEnabled, start: loopStartBeat, end: loopEndBeat };
+  const songRef = useRef(viewSong);
+  songRef.current = viewSong;
+  const loopRef = useRef({ enabled: loopEnabled, startSec: loopStartSec, endSec: loopEndSec });
+  loopRef.current = { enabled: loopEnabled, startSec: loopStartSec, endSec: loopEndSec };
+
+  // Keep the playhead locked to WALL-CLOCK time when the beat domain changes
+  // (×0.5 / ×2 tempo-octave or a meter override). Without this, beat 120 would
+  // jump to the middle of the song after a tempo-octave switch. Both view domains
+  // share the same audio timeline, so a pure ratio converts between them.
+  const prevBeatScaleRef = useRef({
+    songId: song.id,
+    scale: effectiveBeatScale(song, { tempoOctave, meter: meterOverride }),
+  });
+  useEffect(() => {
+    const scale = effectiveBeatScale(song, { tempoOctave, meter: meterOverride });
+    const prev = prevBeatScaleRef.current;
+    if (prev.songId === song.id && prev.scale === scale) return;
+    prevBeatScaleRef.current = { songId: song.id, scale };
+    if (prev.songId !== song.id || prev.scale <= 0) return;
+    const nextBeat = beatRef.current * (scale / prev.scale);
+    beatRef.current = nextBeat;
+    setCurrentBeat(nextBeat);
+  }, [song, tempoOctave, meterOverride]);
+
+  // New song loaded -> clear transcription-derived overrides and loop bounds
+  const activeSongIdRef = useRef(activeSongId);
+  useEffect(() => {
+    if (activeSongIdRef.current === activeSongId) return;
+    activeSongIdRef.current = activeSongId;
+    setTempoOctave(1);
+    setMeterOverride('auto');
+    setLoopEnabled(false);
+    beatRef.current = 0;
+    setCurrentBeat(0);
+  }, [activeSongId]);
 
   // Audio-clock anchor for Piano Only mode (or when no real audio stem is attached)
   const localClockRef = useRef({ startSongSec: 0, startCtxTime: 0 });
@@ -223,10 +278,10 @@ export function App() {
 
   // Precompute sorted playback notes with crisp CC64 sustain handling (no double-extension)
   const playbackNotes = useMemo(() => {
-    const rawPedals = [...(song.pedalEvents ?? [])].sort((a, b) => a.startBeat - b.startBeat);
+    const rawPedals = [...(viewSong.pedalEvents ?? [])].sort((a, b) => a.startBeat - b.startBeat);
     const mergedPedals: Array<{ startBeat: number; endBeat: number }> = [];
     // Only debounce sensor glitches (<= 15ms) so rapid syncopated re-pedals stay clean
-    const bridgeGapBeats = (0.015 * song.bpm) / 60;
+    const bridgeGapBeats = (0.015 * viewSong.bpm) / 60;
     for (const p of rawPedals) {
       if (p.endBeat <= p.startBeat + 0.015) continue;
       if (mergedPedals.length > 0 && p.startBeat - mergedPedals[mergedPedals.length - 1].endBeat <= bridgeGapBeats) {
@@ -239,7 +294,7 @@ export function App() {
       }
     }
 
-    const sorted = [...song.notes]
+    const sorted = [...viewSong.notes]
       .sort((a, b) => a.startBeat - b.startBeat || a.pitch - b.pitch)
       .map((n) => ({
         note: n,
@@ -248,9 +303,9 @@ export function App() {
       }));
 
     // Only extend via CC64 when the source model has NOT already pedal-extended note offsets
-    const alreadyExtended = Boolean(song.pedalExtended);
-    const catchBeats = (0.025 * song.bpm) / 60;
-    const maxSustainBeats = (12.0 * song.bpm) / 60;
+    const alreadyExtended = Boolean(viewSong.pedalExtended);
+    const catchBeats = (0.025 * viewSong.bpm) / 60;
+    const maxSustainBeats = (12.0 * viewSong.bpm) / 60;
     const byPitch = new Map<number, typeof sorted>();
     for (const entry of sorted) {
       const list = byPitch.get(entry.note.pitch) ?? [];
@@ -278,7 +333,7 @@ export function App() {
         // Stop sustain cleanly just before the same pitch is struck again
         if (i + 1 < list.length) {
           const nextStart = list[i + 1].note.startBeat;
-          const guard = (0.015 * song.bpm) / 60;
+          const guard = (0.015 * viewSong.bpm) / 60;
           if (susEnd > nextStart - guard) {
             susEnd = Math.max(keyEndBeat, nextStart - guard);
           }
@@ -289,14 +344,14 @@ export function App() {
     }
 
     return sorted;
-  }, [song.notes, song.pedalEvents, song.pedalExtended, song.bpm]);
+  }, [viewSong.notes, viewSong.pedalEvents, viewSong.pedalExtended, viewSong.bpm]);
 
   const playbackNotesRef = useRef(playbackNotes);
   playbackNotesRef.current = playbackNotes;
 
   const sortedChords = useMemo(
-    () => [...song.chords].sort((a, b) => a.startBeat - b.startBeat),
-    [song.chords]
+    () => [...viewSong.chords].sort((a, b) => a.startBeat - b.startBeat),
+    [viewSong.chords]
   );
   const sortedChordsRef = useRef(sortedChords);
   sortedChordsRef.current = sortedChords;
@@ -404,8 +459,10 @@ export function App() {
       setStemNames({ piano: null, band: null });
     }
     setCurrentBeat(0);
-    setLoopStartBeat(0);
-    setLoopEndBeat(Math.min(song.totalBeats, getBeatsPerBar(song.timeSignature) * 2));
+    setLoopStartSec(0);
+    setLoopEndSec(
+      beatToSec(Math.min(song.totalBeats, getBeatsPerBar(song.timeSignature) * 2), song)
+    );
     localClockRef.current = { startSongSec: 0, startCtxTime: 0 };
     resetSchedCursors(0);
   }, [activeSongId, song.totalBeats, song.timeSignature, resetSchedCursors]);
@@ -478,13 +535,14 @@ export function App() {
 
       // Loop & end-of-song handling
       const lp = loopRef.current;
-      if (lp.enabled && lp.end > lp.start + 0.5 && nowBeat >= lp.end) {
-        const loopSec = beatToSec(lp.start, curSong);
+      if (lp.enabled && lp.endSec > lp.startSec + 0.25 && nowSongSec >= lp.endSec) {
+        const loopSec = lp.startSec;
+        const loopBeat = secToBeat(loopSec, curSong);
         audioEngine.stopAllVoices();
-        resetSchedCursors(lp.start);
+        resetSchedCursors(loopBeat);
         anchorLocalClock(loopSec);
         if (useStemClock) stemPlayer.seek(loopSec);
-        beatRef.current = lp.start;
+        beatRef.current = loopBeat;
         return;
       }
       if (nowBeat >= curSong.totalBeats) {
@@ -628,8 +686,8 @@ export function App() {
   const preferFlats = keyPreferFlats(targetKeyPc, song.keyMinor);
 
   const bounds = useMemo(
-    () => resolveKeyboardBounds(keyboardRange, song.notes, transpose),
-    [keyboardRange, song.notes, transpose]
+    () => resolveKeyboardBounds(keyboardRange, viewSong.notes, transpose),
+    [keyboardRange, viewSong.notes, transpose]
   );
   const keyLayouts = useMemo(
     () => buildKeyLayouts(bounds.minMidi, bounds.maxMidi),
@@ -637,14 +695,14 @@ export function App() {
   );
 
   const fingerByNoteId = useMemo(
-    () => computeSongFingerings(song.notes, transpose),
-    [song.notes, transpose]
+    () => computeSongFingerings(viewSong.notes, transpose, 60 / viewSong.bpm),
+    [viewSong.notes, viewSong.bpm, transpose]
   );
 
   const { activeHandsByMidi, activeFingersByMidi } = useMemo(() => {
     const hands = new Map<number, Hand>();
     const fingers = new Map<number, FingerNumber>();
-    for (const note of song.notes) {
+    for (const note of viewSong.notes) {
       if (currentBeat >= note.startBeat && currentBeat < note.startBeat + note.durationBeats) {
         const midi = note.pitch + transpose;
         hands.set(midi, note.hand);
@@ -653,15 +711,15 @@ export function App() {
       }
     }
     return { activeHandsByMidi: hands, activeFingersByMidi: fingers };
-  }, [song.notes, currentBeat, transpose, fingerByNoteId]);
+  }, [viewSong.notes, currentBeat, transpose, fingerByNoteId]);
 
   const activeChord = useMemo(() => {
     return (
-      song.chords.find(
+      viewSong.chords.find(
         (c) => currentBeat >= c.startBeat && currentBeat < c.startBeat + c.durationBeats
-      ) ?? song.chords[0]
+      ) ?? viewSong.chords[0]
     );
-  }, [song.chords, currentBeat]);
+  }, [viewSong.chords, currentBeat]);
 
   const handleImportGigPackOrMidi = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1036,12 +1094,12 @@ export function App() {
         {(viewMode === 'split' || viewMode === 'sheet') && (
           <section className={`sheet-pane ${viewMode === 'sheet' ? 'full' : ''}`}>
             <SheetMusicView
-              song={song}
+              song={viewSong}
               currentBeat={currentBeat}
               transposeSemitones={transpose}
               loopEnabled={loopEnabled}
-              loopStartBeat={loopStartBeat}
-              loopEndBeat={loopEndBeat}
+              loopStartBeat={secToBeat(loopStartSec, viewSong)}
+              loopEndBeat={secToBeat(loopEndSec, viewSong)}
               muteLH={mix.muteLH}
               muteRH={mix.muteRH}
               onSeekBeat={seekBeat}
@@ -1052,7 +1110,7 @@ export function App() {
         {(viewMode === 'split' || viewMode === 'roll') && (
           <section className={`roll-pane ${viewMode === 'roll' ? 'full' : ''}`}>
             <PianoRollCanvas
-              song={song}
+              song={viewSong}
               currentBeat={currentBeat}
               transposeSemitones={transpose}
               keyLayouts={keyLayouts}
@@ -1171,7 +1229,11 @@ export function App() {
 
         {/* Tempo Control */}
         <div className="control-pill tempo-pill">
-          <span className="pill-label">{Math.round(song.bpm * tempoScale)} BPM</span>
+          <span className="pill-label">
+            {viewSong.timeSignature[1] === 8 && viewSong.timeSignature[0] % 3 === 0 ? '♩. ' : ''}
+            {Math.round(viewSong.bpm * tempoScale)} BPM
+            {tempoOctave !== 1 && <em className="pill-sub">{tempoOctave === 0.5 ? '½×' : '2×'}</em>}
+          </span>
           <input
             type="range"
             min={0.4}
@@ -1207,14 +1269,18 @@ export function App() {
               <button
                 type="button"
                 className="mini-btn"
-                onClick={() => setLoopStartBeat(Math.floor(currentBeat))}
+                onClick={() => setLoopStartSec(beatToSec(currentBeat, viewSong))}
               >
                 Set A
               </button>
               <button
                 type="button"
                 className="mini-btn"
-                onClick={() => setLoopEndBeat(Math.max(loopStartBeat + 1, Math.ceil(currentBeat)))}
+                onClick={() => {
+                  const endSec = beatToSec(Math.ceil(currentBeat), viewSong);
+                  const minSec = loopStartSec + Math.max(0.3, 60 / Math.max(1, viewSong.bpm));
+                  setLoopEndSec(Math.max(minSec, endSec));
+                }}
               >
                 Set B
               </button>
@@ -1431,6 +1497,89 @@ export function App() {
               </div>
               <input type="file" accept="audio/*,.mp3,.wav,.m4a" hidden onChange={(e) => handleLoadStem('band', e)} />
             </label>
+
+            {/* Tempo & Meter safety valves — fix 136-vs-71 BPM and 4/4-vs-12/8
+                errors instantly without re-transcribing the audio. */}
+            <div className="drawer-section-title">
+              <Gauge size={15} /> Tempo &amp; Meter
+            </div>
+            <div className="meter-override-block">
+              <div className="meter-override-row">
+                <span className="meter-override-label">Tempo</span>
+                <div className="segmented" role="group" aria-label="Tempo octave">
+                  {([0.5, 1, 2] as const).map((oct) => (
+                    <button
+                      key={oct}
+                      type="button"
+                      className={`seg-btn ${tempoOctave === oct ? 'active' : ''}`}
+                      onClick={() => setTempoOctave(oct as TempoOctave)}
+                      title={
+                        oct === 0.5
+                          ? 'Halve the tempo (fixes 2× errors like 136 → 68 BPM)'
+                          : oct === 2
+                            ? 'Double the tempo (fixes 0.5× / half-time detections)'
+                            : 'Use the detected tempo'
+                      }
+                    >
+                      {oct === 0.5 ? '×0.5' : oct === 2 ? '×2' : '1×'}
+                    </button>
+                  ))}
+                </div>
+                <span className="meter-override-value">
+                  {viewSong.timeSignature[1] === 8 && viewSong.timeSignature[0] % 3 === 0
+                    ? '♩.='
+                    : ''}
+                  {Math.round(viewSong.bpm)} BPM
+                  {tempoOctave !== 1 ? ` (detected ${Math.round(song.bpm)})` : ''}
+                </span>
+              </div>
+              <div className="meter-override-row">
+                <span className="meter-override-label">Meter</span>
+                <div className="segmented" role="group" aria-label="Meter override">
+                  {METER_OPTIONS.map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`seg-btn ${meterOverride === m ? 'active' : ''}`}
+                      onClick={() => setMeterOverride(m)}
+                      title={
+                        m === 'auto'
+                          ? `Use detected meter (${song.timeSignature[0]}/${song.timeSignature[1]})`
+                          : `Force ${m} bar lines and re-quantize the beat grid`
+                      }
+                    >
+                      {m === 'auto' ? 'Auto' : m}
+                    </button>
+                  ))}
+                </div>
+                <span className="meter-override-value">
+                  {viewSong.timeSignature[0]}/{viewSong.timeSignature[1]}
+                </span>
+              </div>
+              {(tempoOctave !== 1 || meterOverride !== 'auto') && (
+                <div className="meter-override-row">
+                  <span className="meter-override-label" />
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={() => {
+                      setTempoOctave(1);
+                      setMeterOverride('auto');
+                    }}
+                  >
+                    Reset to detected
+                  </button>
+                  <span className="meter-override-value">
+                    {Math.ceil(viewSong.totalBeats / getBeatsPerBar(viewSong.timeSignature))} bars
+                  </span>
+                </div>
+              )}
+            </div>
+            <p className="drawer-hint">
+              Beat tracking sometimes doubles the tempo (136 instead of 71) or reads 12/8 as
+              4/4. These overrides re-group bar lines in the player only — your audio and
+              notes are never re-transcribed.
+            </p>
 
             {/* 3. Optional YouTube Link via Live Colab Backend */}
             <div className="drawer-section-title">

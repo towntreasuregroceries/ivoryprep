@@ -229,9 +229,14 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
       const barIdx = Math.floor(qBeat / beatsPerBar);
       const halfBarIdx = Math.floor((qBeat % beatsPerBar) / Math.max(1, beatsPerBar / 2));
 
-      // Use 8va display on treble chords reaching C6 (84+) so ledger lines never collide with chord names
-      const maxPitch = Math.max(...group.map((g) => g.pitch));
-      const is8va = isTreble && maxPitch >= 84;
+      // Use 8va display on treble chords reaching C6 (84+) so ledger lines never collide
+      // with chord names — but compute it from SUSTAINED notes only (>= ~100 ms). One
+      // ghost overtone at C7 (a transient bleed sliver) must never force the whole bar
+      // into 8va or produce colliding 8va markings.
+      const sustained = group.filter((g) => g.note.durationBeats * secPerBeat >= 0.1);
+      const sustainedMaxPitch =
+        sustained.length > 0 ? Math.max(...sustained.map((g) => g.pitch)) : -1;
+      const is8va = isTreble && sustained.length > 0 && sustainedMaxPitch >= 84;
 
       // Convert pitches to staff positions (shifted down 1 octave when marked 8va)
       const byStep = new Map<string, { item: MappedNote; step: number; accidental: string }>();
