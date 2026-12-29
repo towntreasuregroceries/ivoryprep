@@ -8,3 +8,7 @@ vite.preview.config.mjs
 
 # Local pipeline cache written by the Colab loader
 .ivoryprep_cache/
+
+# Local secrets (GEMINI_API_KEY=...) — never commit
+backend/.env
+.env

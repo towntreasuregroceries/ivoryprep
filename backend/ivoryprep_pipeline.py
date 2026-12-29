@@ -21,7 +21,7 @@ GEMINI_API_KEY         optional; only used for symbolic chord polish
 Generated from IvoryPrep_0Bob_Pipeline.ipynb cell "5. Helper Functions".
 Regenerate with: python3 scripts/sync_pipeline_module.py
 """
-import hashlib, json, math, os, re, shutil, subprocess, sys, urllib.request
+import hashlib, json, math, os, re, shutil, subprocess, sys, urllib.error, urllib.request
 from pathlib import Path
 import librosa, numpy as np, pretty_midi, torch
 
@@ -1197,9 +1197,52 @@ def infer_bar_chords(notes, total_beats, beats_per_bar=4, key_pc=None, key_minor
         chords.append(evt)
     return chords
 
+GEMINI_MODEL_CHAIN = [
+    m.strip() for m in os.getenv(
+        'GEMINI_MODEL', 'gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite'
+    ).split(',') if m.strip()
+]
+GEMINI_LAST_STATUS = {}
+
+
+def _gemini_generate(model: str, api_key: str, body: bytes, timeout: int = 20) -> str:
+    """POST to generateContent and return the text part, with a useful error."""
+    url = (
+        'https://generativelanguage.googleapis.com/v1beta/models/'
+        f'{model}:generateContent?key={api_key}'
+    )
+    req = urllib.request.Request(
+        url, data=body, headers={'Content-Type': 'application/json'}, method='POST'
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as exc:
+        # urllib's default message is just "HTTP Error 503"; the body says why
+        # (bad key, model retired, quota, overload), so keep it.
+        try:
+            detail = exc.read().decode('utf-8', 'replace')[:300]
+        except Exception:
+            detail = ''
+        raise RuntimeError(f'{model}: HTTP {exc.code} {detail or exc.reason}') from exc
+    candidates = raw.get('candidates') or []
+    if not candidates:
+        raise RuntimeError(f'{model}: no candidates in response (blocked? {str(raw)[:200]})')
+    parts = candidates[0].get('content', {}).get('parts') or []
+    if not parts or 'text' not in parts[0]:
+        raise RuntimeError(f'{model}: response had no text part ({str(raw)[:200]})')
+    return parts[0]['text']
+
+
 def polish_chords_with_gemini(chords, notes, key_pc, key_minor, total_beats, api_key: str):
     api_key = (api_key or os.getenv('GEMINI_API_KEY', '')).strip()
-    if not api_key or not chords or len(chords) > 220:
+    if not api_key:
+        GEMINI_LAST_STATUS.clear()
+        GEMINI_LAST_STATUS.update({'state': 'disabled', 'detail': 'no GEMINI_API_KEY configured'})
+        return chords
+    if not chords or len(chords) > 220:
+        GEMINI_LAST_STATUS.clear()
+        GEMINI_LAST_STATUS.update({'state': 'skipped', 'detail': f'{len(chords)} chord windows'})
         return chords
     eff_maj = (key_pc + 3) % 12 if key_minor else key_pc
     names = _NOTE_NAMES_FLAT if eff_maj in _PREFER_FLATS_MAJOR else _NOTE_NAMES_SHARP
@@ -1226,14 +1269,29 @@ def polish_chords_with_gemini(chords, notes, key_pc, key_minor, total_beats, api
         'contents': [{'parts': [{'text': prompt}]}],
         'generationConfig': {'temperature': 0.1, 'responseMimeType': 'application/json'},
     }).encode('utf-8')
-    url = f'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}'
+    failures = []
+    out = None
+    used_model = None
+    for model in GEMINI_MODEL_CHAIN:
+        try:
+            text = _gemini_generate(model, api_key, body)
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                out, used_model = parsed, model
+                break
+            failures.append(f'{model}: expected a JSON array')
+        except Exception as exc:
+            failures.append(str(exc))
+            continue
+
+    if out is None:
+        detail = ' | '.join(failures)[:500]
+        GEMINI_LAST_STATUS.clear()
+        GEMINI_LAST_STATUS.update({'state': 'error', 'detail': detail, 'models': GEMINI_MODEL_CHAIN})
+        print(f'Gemini chord polish skipped ({detail}); keeping Viterbi chords.')
+        return chords
+
     try:
-        req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            raw = json.loads(resp.read().decode('utf-8'))
-        out = json.loads(raw['candidates'][0]['content']['parts'][0]['text'])
-        if not isinstance(out, list):
-            return chords
         refined = [dict(c) for c in chords]
         for it in out:
             if not isinstance(it, dict):
@@ -1246,10 +1304,14 @@ def polish_chords_with_gemini(chords, notes, key_pc, key_minor, total_beats, api
                     refined[i]['bassPc'] = b
                 else:
                     refined[i].pop('bassPc', None)
-        print('Gemini symbolic chord polish applied!')
+        GEMINI_LAST_STATUS.clear()
+        GEMINI_LAST_STATUS.update({'state': 'applied', 'model': used_model, 'windows': len(refined)})
+        print(f'Gemini chord polish applied to {len(refined)} bars via {used_model}.')
         return refined
     except Exception as exc:
-        print(f'Gemini chord polish skipped ({exc}); keeping Viterbi chords.')
+        GEMINI_LAST_STATUS.clear()
+        GEMINI_LAST_STATUS.update({'state': 'error', 'detail': str(exc)})
+        print(f'Gemini chord polish could not be applied ({exc}); keeping Viterbi chords.')
         return chords
 
 def transcribe_to_song_json(tx_wav: Path, audio_path: Path, song_out: Path, title: str, model_name: str, resolved_mode: str, sep_used: str = 'none'):

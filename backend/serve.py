@@ -47,12 +47,41 @@ API_VERSION = 16
 _PIPELINE: Any = None
 _PIPELINE_ERROR: Optional[str] = None
 _PIPELINE_LOCK = threading.Lock()
+GEMINI_MODEL_CHAIN_FALLBACK = (
+    'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'
+)
 CONFIG: Dict[str, str] = {
     'model': 'auto',
     'separator': 'htdemucs_6s',
     'song_type': 'auto',
     'bitrate': '128k',
 }
+
+
+def load_env_file(path: Path) -> list:
+    """Read KEY=VALUE lines into os.environ (never overrides a real env var).
+
+    Lets you keep GEMINI_API_KEY in backend/.env (git-ignored) instead of typing
+    it into the launcher or committing it.
+    """
+    loaded = []
+    try:
+        lines = path.read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return loaded
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, _, value = line.partition('=')
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        if not key or not value:
+            continue
+        if os.environ.get(key):
+            continue
+        os.environ[key] = value
+        loaded.append(key)
+    return loaded
 
 
 def configure(**kwargs: str) -> None:
@@ -65,6 +94,15 @@ def configure(**kwargs: str) -> None:
         _PIPELINE.SEPARATOR = CONFIG['separator']
         _PIPELINE.SONG_TYPE = CONFIG['song_type']
         _PIPELINE.STEM_BITRATE = CONFIG['bitrate']
+
+
+def apply_api_keys() -> None:
+    """Push keys loaded from .env into the pipeline module after import."""
+    if _PIPELINE is None:
+        return
+    key = os.getenv('GEMINI_API_KEY', '').strip()
+    if key and not getattr(_PIPELINE, 'GEMINI_API_KEY', ''):
+        _PIPELINE.GEMINI_API_KEY = key
 
 
 def load_pipeline() -> Any:
@@ -82,6 +120,7 @@ def load_pipeline() -> Any:
 
             configure(**CONFIG)
             _PIPELINE = pipeline
+            apply_api_keys()
             _PIPELINE_ERROR = None
         except Exception as exc:  # pragma: no cover - depends on the machine
             _PIPELINE_ERROR = f'{type(exc).__name__}: {exc}'
@@ -353,6 +392,12 @@ def build_app(static_dir: Optional[Path] = None):
             'missingTools': missing_tools(),
             'engines': available_engines(),
             'engineError': ENGINE_IMPORT_ERROR.get(CONFIG['model']) or None,
+            'gemini': {
+                'enabled': bool(os.getenv('GEMINI_API_KEY', '').strip()),
+                'models': (_PIPELINE.GEMINI_MODEL_CHAIN if _PIPELINE is not None
+                           else list(GEMINI_MODEL_CHAIN_FALLBACK)),
+                'last': (getattr(_PIPELINE, 'GEMINI_LAST_STATUS', {}) if _PIPELINE else {}),
+            },
             'tools': dict(TOOL_NOTES),
             'device': device_report(),
             'model': CONFIG['model'],
@@ -506,6 +551,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     configure(**CONFIG)
 
+    env_file = ROOT / '.env'
+    loaded = load_env_file(env_file)
+    if loaded:
+        print(f"  .env       : loaded {', '.join(loaded)} from {env_file}")
+
     ensure_tools(DEFAULT_WORK_DIR)
     device = device_report()
 
@@ -529,6 +579,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         fallback = 'bytedance' if CONFIG['model'] != 'bytedance' else 'auto'
         print(f"         trying '{fallback}' instead")
         configure(model=fallback)
+    gemini_key = os.getenv('GEMINI_API_KEY', '').strip()
+    if gemini_key:
+        chain = os.getenv('GEMINI_MODEL') or ', '.join(GEMINI_MODEL_CHAIN_FALLBACK)
+        print(f"  gemini     : enabled ({chain}) - chord polish after transcription")
+    else:
+        print('  gemini     : disabled (optional) - put GEMINI_API_KEY=... in backend/.env')
     print(f"  ffmpeg     : {TOOL_NOTES.get('ffmpeg', '?')}")
     print(f"  transkun   : {TOOL_NOTES.get('transkun', '?')}")
     tools = missing_tools()
