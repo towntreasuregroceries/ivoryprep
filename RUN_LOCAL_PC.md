@@ -35,6 +35,9 @@ Notes for the PC-only path:
   `.venv` are kept, so it goes straight to "Starting".
 - **No ffmpeg install needed:** if Windows has no `ffmpeg.exe`, the server copies the
   one bundled with the `imageio-ffmpeg` wheel into `backend/work/bin/` and uses it.
+- **The player is rebuilt on every launch.** `git pull` changes `piano-practice-pwa/src`,
+  and a stale `dist/` would serve an old UI (a fixed bug can look unfixed); the
+  npm build takes about a second once dependencies are installed.
 - **Keep the console window open** while transcribing. Closing it stops the
   server; the app keeps running, but uploads stop until you start it again.
 
@@ -189,6 +192,7 @@ and no mixed-content problem even without a tunnel — just open
 |---|---|
 | `error: Microsoft Visual C++ 14.0 ... ncls` / `Failed building wheel for ncls` | You are on Python 3.13+. Install Python 3.12 (or let the launcher offer winget) and run again — `ncls` has no 3.13 wheel. Nothing needs changing on your GPU side. |
 | `No module named 'fastapi'` (or numpy) at startup | A half-finished first install. Re-run `run_windows.bat` — it now checks the packages on **every** run instead of trusting `.venv` to exist, and repairs what's missing. |
+| `No module named 'audioread'` (ByteDance engine) | `pip install audioread` — the engine imports it without declaring it. The launcher now checks the engine import and repairs this automatically. |
 | `/health` green but upload says `500` | Watch the console — usually `transkun` missing, or a file ffmpeg can't decode. Note the server bundles its own ffmpeg, so a missing system ffmpeg is no longer a blocker. |
 | `[WARN] missing: ffmpeg` | `pip install imageio-ffmpeg` (the launcher installs it), or `winget install Gyan.FFmpeg`. |
 | Warnings about NumPy on startup | Cosmetic — torch imported before numpy existed in that session. It disappears once the packages are installed and the server is restarted. |

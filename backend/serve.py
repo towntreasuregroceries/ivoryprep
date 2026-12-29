@@ -174,6 +174,38 @@ def available_engines() -> Dict[str, bool]:
     return {'transkun': transkun_ok, 'bytedance': bytedance_ok}
 
 
+ENGINE_IMPORT_ERROR: Dict[str, str] = {}
+
+
+def engine_import_error(model: str) -> Optional[str]:
+    """Import the engine for real and return a short error message if it breaks.
+
+    find_spec() only proves a package exists. piano_transcription_inference, for
+    example, imports `audioread` without declaring it, so a job would fail minutes
+    in with a plain ModuleNotFoundError. Importing once here turns that into a
+    startup message with the exact pip command.
+    """
+    if model in ENGINE_IMPORT_ERROR:
+        return ENGINE_IMPORT_ERROR[model] or None
+    try:
+        if model == 'bytedance':
+            import piano_transcription_inference  # noqa: F401, PLC0415
+        elif model in ('auto', 'hybrid', 'transkun', 'transkun_no_ext'):
+            if shutil.which('transkun') is None:
+                import transkun  # noqa: F401, PLC0415
+        ENGINE_IMPORT_ERROR[model] = ''
+        return None
+    except Exception as exc:
+        ENGINE_IMPORT_ERROR[model] = f'{type(exc).__name__}: {exc}'
+        return ENGINE_IMPORT_ERROR[model]
+
+
+def pip_hint_for(missing: Optional[str]) -> str:
+    known = {'audioread': 'audioread', 'torchlibrosa': 'torchlibrosa', 'mido': 'mido'}
+    package = known.get(missing or '', missing or '')
+    return f'pip install {package}' if package else 'pip install -r backend/requirements-local.txt'
+
+
 def resolve_model(requested: str, engines: Dict[str, bool]) -> str:
     """Downgrade to an engine that exists instead of failing on the first song."""
     needs_transkun = requested in ('auto', 'hybrid', 'transkun', 'transkun_no_ext')
@@ -273,6 +305,10 @@ def transcribe_audio(job_id: str, audio_path: Path, title: str) -> None:
         )
     except Exception as exc:
         detail = f'{type(exc).__name__}: {exc}'
+        if isinstance(exc, ModuleNotFoundError) and exc.name:
+            hint = pip_hint_for(exc.name)
+            detail += f' — this engine needs a package that is not installed. Fix: {hint}'
+            print(f'[job {job_id}] missing package "{exc.name}" — fix: {hint}', flush=True)
         print(f'[job {job_id}] failed: {detail}', flush=True)
         traceback.print_exc()
         _set_job(job_id, status='error', detail=detail, finishedAt=time_now())
@@ -316,6 +352,7 @@ def build_app(static_dir: Optional[Path] = None):
             'pipelineError': _PIPELINE_ERROR,
             'missingTools': missing_tools(),
             'engines': available_engines(),
+            'engineError': ENGINE_IMPORT_ERROR.get(CONFIG['model']) or None,
             'tools': dict(TOOL_NOTES),
             'device': device_report(),
             'model': CONFIG['model'],
@@ -485,6 +522,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"  work dir   : {DEFAULT_WORK_DIR}")
     print(f"  engines    : transkun={'yes' if engines['transkun'] else 'no'} "
           f"bytedance={'yes' if engines['bytedance'] else 'no'}")
+
+    engine_error = engine_import_error(CONFIG['model'])
+    if engine_error:
+        print(f"  [WARN] engine '{CONFIG['model']}' cannot load: {engine_error}")
+        fallback = 'bytedance' if CONFIG['model'] != 'bytedance' else 'auto'
+        print(f"         trying '{fallback}' instead")
+        configure(model=fallback)
     print(f"  ffmpeg     : {TOOL_NOTES.get('ffmpeg', '?')}")
     print(f"  transkun   : {TOOL_NOTES.get('transkun', '?')}")
     tools = missing_tools()
@@ -495,7 +539,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         print('         pip install transkun                      (best; Python 3.11/3.12)')
         print('         pip install piano-transcription-inference (any Python, no compiler)')
     elif not engines['transkun']:
-        print('  [i] Transkun V2 not installed here — the ByteDance engine will be used.')
+        if engine_import_error(CONFIG['model']):
+            print("  [WARN] no working engine — install the missing package shown above")
+        else:
+            print('  [i] Transkun V2 not installed here — the ByteDance engine will be used.')
     print('=' * 64)
 
     threading.Thread(target=worker_loop, daemon=True).start()

@@ -30,4 +30,8 @@ pydantic
 
 # Fallback piano engine: pure-python wheels, no C++ compiler needed.
 # Used automatically when Transkun V2 is unavailable (see requirements-transkun.txt).
+# NOTE: piano_transcription_inference imports `audioread` but does not declare it,
+# and librosa 0.10 dropped it - so it must be listed explicitly or the engine dies
+# with "No module named 'audioread'" on the first song.
 piano-transcription-inference
+audioread
