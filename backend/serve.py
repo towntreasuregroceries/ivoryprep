@@ -265,6 +265,126 @@ def missing_tools() -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
+# YouTube: yt-dlp needs a JavaScript runtime in 2026, and a flagged IP gets a
+# bot check. Both are diagnosable, so say which one it is instead of "failed".
+# --------------------------------------------------------------------------- #
+
+YTDLP_LAST_ERROR: Dict[str, str] = {}
+
+
+def ytdlp_version() -> Optional[str]:
+    try:
+        import yt_dlp  # noqa: PLC0415
+
+        return str(getattr(yt_dlp.version, '__version__', 'unknown'))
+    except Exception:
+        return None
+
+
+def detect_js_runtime() -> Optional[list]:
+    """Return the yt-dlp --js-runtimes arguments for a usable JS engine."""
+    scripts = Path(sys.executable).parent
+    for exe in (scripts / 'deno.exe', scripts / 'deno'):
+        if exe.exists():
+            return ['--js-runtimes', f'deno:{exe}']
+    if shutil.which('deno'):
+        return ['--js-runtimes', 'deno']
+    node = shutil.which('node')
+    if node:
+        try:
+            out = subprocess.run([node, '--version'], capture_output=True, text=True, timeout=10)
+            major = int(out.stdout.strip().lstrip('v').split('.')[0])
+            if major >= 22:
+                return ['--js-runtimes', f'node:{node}']
+        except Exception:
+            pass
+    return None
+
+
+def youtube_capabilities() -> Dict[str, Any]:
+    runtime = detect_js_runtime()
+    return {
+        'ytdlp': ytdlp_version(),
+        'jsRuntime': runtime[1] if runtime else None,
+        'cookiesFile': bool(os.getenv('IVORYPREP_YTDLP_COOKIES', '').strip()),
+    }
+
+
+def classify_youtube_failure(stderr: str) -> tuple:
+    """Map yt-dlp output to (retryable, message-with-fix)."""
+    low = (stderr or '').lower()
+    if 'sign in to confirm' in low or 'login_required' in low or 'not a bot' in low:
+        return True, (
+            'YouTube wants a signed-in session for this request (bot check). '
+            'Options: pass cookies once - set IVORYPREP_YTDLP_COOKIES to a cookies.txt, or run '
+            '`yt-dlp --cookies-from-browser firefox URL` - or transcribe the MP3 instead.'
+        )
+    if 'no supported javascript runtime' in low or 'n challenge solving failed' in low:
+        return False, (
+            'yt-dlp needs a JavaScript runtime for YouTube. Install Deno '
+            '(`pip install "yt-dlp[default,deno]"`) or Node.js 22+ and restart the server.'
+        )
+    if 'http error 403' in low:
+        return True, (
+            'YouTube returned 403 (expired signature/cookies). Update yt-dlp '
+            '(`pip install -U "yt-dlp[default]"`) and retry.'
+        )
+    if 'requested format is not available' in low:
+        return True, 'That link has no audio-only format; retrying with a different selector.'
+    if any(k in low for k in ('private video', 'video unavailable', 'members-only',
+                              'sign in to confirm your age', 'removed by the uploader')):
+        return False, 'That video is private, age-restricted, region-locked or deleted - nothing can download it.'
+    if 'unsupported url' in low:
+        return False, 'That is not a link yt-dlp recognises. Paste a YouTube video or playlist URL.'
+    return False, 'YouTube download failed: ' + (stderr or '').strip().splitlines()[-1][:200]
+
+
+def download_youtube_audio(url: str, work_dir: Path) -> Path:
+    """Download a YouTube link to WAV, trying the workarounds that actually work."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    common = [
+        '--no-playlist', '--no-progress', '--no-warnings',
+        '-x', '--audio-format', 'wav', '--audio-quality', '0',
+        '-f', 'bestaudio/best',
+        '-o', str(work_dir / '%(title).60s.%(ext)s'),
+    ]
+    runtime = detect_js_runtime()
+    if runtime:
+        common += runtime
+
+    attempts: list = []
+    cookies_file = os.getenv('IVORYPREP_YTDLP_COOKIES', '').strip()
+    if cookies_file:
+        attempts.append(('cookies file', ['--cookies', cookies_file]))
+    attempts.append(('default clients', []))
+    attempts.append(('mweb/tv clients', ['--extractor-args', 'youtube:player_client=default,mweb,tv']))
+    for browser in ('firefox', 'chrome', 'edge'):
+        attempts.append((f'{browser} cookies', ['--cookies-from-browser', browser]))
+
+    last_message = 'YouTube download failed.'
+    for label, extra in attempts:
+        print(f'[youtube] trying {label}…', flush=True)
+        proc = subprocess.run(
+            [sys.executable, '-m', 'yt_dlp', *common, *extra, url],
+            capture_output=True, text=True,
+        )
+        wavs = sorted(work_dir.glob('*.wav'))
+        if proc.returncode == 0 and wavs:
+            YTDLP_LAST_ERROR.clear()
+            print(f'[youtube] downloaded via {label}: {wavs[0].name}', flush=True)
+            return wavs[0]
+
+        stderr = (proc.stderr or '') + (proc.stdout or '')
+        retryable, last_message = classify_youtube_failure(stderr)
+        print(f'[youtube] {label} failed: {last_message}', flush=True)
+        if not retryable:
+            break
+    YTDLP_LAST_ERROR.clear()
+    YTDLP_LAST_ERROR.update({'detail': last_message, 'url': url})
+    raise RuntimeError(last_message)
+
+
+# --------------------------------------------------------------------------- #
 # Job store — one GPU job at a time, results kept in memory
 # --------------------------------------------------------------------------- #
 
@@ -392,6 +512,7 @@ def build_app(static_dir: Optional[Path] = None):
             'missingTools': missing_tools(),
             'engines': available_engines(),
             'engineError': ENGINE_IMPORT_ERROR.get(CONFIG['model']) or None,
+            'youtube': {**youtube_capabilities(), 'lastError': YTDLP_LAST_ERROR.get('detail')},
             'gemini': {
                 'enabled': bool(os.getenv('GEMINI_API_KEY', '').strip()),
                 'models': (_PIPELINE.GEMINI_MODEL_CHAIN if _PIPELINE is not None
@@ -436,19 +557,10 @@ def build_app(static_dir: Optional[Path] = None):
             work = DEFAULT_WORK_DIR / job_id
             work.mkdir(parents=True, exist_ok=True)
             try:
-                subprocess.run(
-                    [
-                        'yt-dlp', '-x', '--audio-format', 'wav', '--audio-quality', '0',
-                        '--no-playlist', '-o', str(work / '%(title).60s.%(ext)s'), url,
-                    ],
-                    check=True,
-                )
-                wavs = sorted(work.glob('*.wav'))
-                if not wavs:
-                    raise RuntimeError('Could not download audio from that link (YouTube bot check?).')
-                transcribe_audio(job_id, wavs[0], wavs[0].stem)
+                wav_path = download_youtube_audio(url, work)
+                transcribe_audio(job_id, wav_path, wav_path.stem)
             except Exception as exc:
-                _set_job(job_id, status='error', detail=f'{type(exc).__name__}: {exc}')
+                _set_job(job_id, status='error', detail=str(exc))
 
         threading.Thread(target=download_then_transcribe, daemon=True).start()
         return {'jobId': job_id, 'status': 'queued'}
@@ -579,6 +691,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         fallback = 'bytedance' if CONFIG['model'] != 'bytedance' else 'auto'
         print(f"         trying '{fallback}' instead")
         configure(model=fallback)
+    yt = youtube_capabilities()
+    if yt['ytdlp'] is None:
+        print('  youtube    : yt-dlp not installed (pip install "yt-dlp[default]")')
+    else:
+        rt = yt['jsRuntime'] or 'NONE (install Deno or Node 22+)'
+        print(f"  youtube    : yt-dlp {yt['ytdlp']} · js runtime {rt}")
     gemini_key = os.getenv('GEMINI_API_KEY', '').strip()
     if gemini_key:
         chain = os.getenv('GEMINI_MODEL') or ', '.join(GEMINI_MODEL_CHAIN_FALLBACK)

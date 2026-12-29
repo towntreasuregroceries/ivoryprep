@@ -21,7 +21,10 @@ librosa
 soundfile
 pretty_midi
 demucs
-yt-dlp
+# YouTube links: [default] pulls the JS challenge-solver scripts. A runtime is also
+# needed on 2026 YouTube - the launcher installs Deno (pip extra "deno") or uses
+# Node.js 22+ if that is what you already have.
+yt-dlp[default]
 imageio-ffmpeg
 fastapi
 uvicorn

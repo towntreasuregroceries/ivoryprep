@@ -195,6 +195,50 @@ The server imports the chosen engine at startup and prints
 - **One weight folder:** the launcher sets `IVORYPREP_MODEL_DIR=<repo>\backend\models`
   so the prefetch and the server agree (the pipeline's built-in default is a Colab path).
 
+### YouTube links (paste and go)
+
+The server downloads the link itself, so "paste a link" works on your PC — no Colab.
+
+Two 2026 requirements, both handled by the launcher:
+
+1. **`yt-dlp[default]`** — the `[default]` extra ships YouTube's JS challenge-solver
+   scripts. The launcher upgrades it on every start.
+2. **A JavaScript runtime** — YouTube scrambles formats behind JavaScript. Either
+   `pip install "yt-dlp[deno]"` (the launcher tries this) or **Node.js 22+**, which
+   `serve.py` detects and passes as `--js-runtimes node`.
+
+The banner prints exactly what it found, e.g.
+`youtube : yt-dlp 2026.12.12 · js runtime node:C:\Program Files\nodejs\node.exe`,
+and `/health` exposes the same under `youtube`.
+
+If a link still fails, the message names the cause:
+
+| Message | Meaning | Fix |
+|---|---|---|
+| "bot check" | YouTube wants a signed-in session for that IP | cookies once: `IVORYPREP_YTDLP_COOKIES=C:\path\cookies.txt` in `backend/.env`, or transcribe the MP3 |
+| "needs a JavaScript runtime" | no Deno/Node 22+ | `pip install "yt-dlp[deno]"` |
+| "403" | stale signature/cookies | `pip install -U "yt-dlp[default]"` |
+| "private, age-restricted, region-locked or deleted" | nothing can download it | pick another link or upload the audio |
+
+A home connection is the easy case — datacenter IPs (Colab, Modal, VPS) are the ones
+YouTube challenges hardest. Downloads are serialized, so there is no burst-rate
+problem. Cookies are only needed for private/age-restricted/members-only content;
+treat a cookies file like a password, and prefer a throwaway account.
+
+### How hands are split
+
+- At most **5 notes per hand** and **13 semitones of reach** at any instant.
+- The DP decides per onset, then a **repair pass** re-checks the *sounding* set
+  (held notes + new ones) and moves the most movable note to the other hand when
+  that keeps both hands legal. It also undoes left/right crossings.
+- Anything still impossible is **printed**, not hidden:
+  `Hand split note: R still needs 5 notes / 17 semitones at once (source audio has a
+  simultaneous stack wider than two hands - likely bleed)`.
+  That message means the *transcription* invented a cluster (bleed/shimmer), not that
+  the splitter gave up: try `Solo Piano` for a dry recording, or the Transkun engine.
+- Manual override stays available: select notes → assign hand, or ask Tony
+  ("move the left hand", "drop the left hand an octave").
+
 ### Optional: Gemini chord polish
 
 Chord symbols come from a Viterbi pass over the notes, so they are honest but

@@ -148,6 +148,14 @@ if "%MODE%"=="full" (
   )
 )
 
+REM ---------- 4b. YouTube: solver scripts + a JS runtime ----------
+REM 2026 YouTube needs a JavaScript engine to unscramble formats. Deno via the pip
+REM extra is zero-config; Node 22+ also works and serve.py detects it. Non-fatal.
+echo   Checking YouTube support ^(yt-dlp + JavaScript runtime^)...
+python -m pip install --upgrade --quiet "yt-dlp[default]" || echo   [i] yt-dlp upgrade failed - links may fail until it is updated.
+python -m pip install --quiet "yt-dlp[deno]" 2>nul || echo   [i] Deno extra unavailable - Node.js 22+ will be used if present.
+python -c "import shutil,subprocess,sys; n=shutil.which('node'); print('   node:', (subprocess.run([n,'--version'],capture_output=True,text=True).stdout.strip() if n else 'not found'))"
+
 REM ---------- 5. verify ----------
 python -c "import numpy, fastapi, uvicorn, librosa, pretty_midi, imageio_ffmpeg" >nul 2>nul
 if errorlevel 1 (
