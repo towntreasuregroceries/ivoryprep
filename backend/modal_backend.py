@@ -723,6 +723,115 @@ def _infer_bar_chords(
     return chords
 
 
+
+def _gemini_edit_plan(
+    instruction: str,
+    notes: list[dict],
+    bpm: float,
+    time_signature: list[int],
+    selected_ids: list[str],
+) -> dict | None:
+    """Translate a plain-English practice edit into a validated symbolic plan.
+
+    This is the "Annie"-style assistant: the model never touches audio and never
+    returns note data — only a small, whitelisted plan the client applies locally
+    (so every change lands on the client's undo stack). Returns None when Gemini
+    is unavailable, so callers can fall back to the client-side parser.
+    """
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or not instruction.strip() or not notes:
+        return None
+
+    # Keep the prompt small: cap the note list, send only what matters.
+    compact_notes = [
+        {
+            "id": n.get("id"),
+            "p": n.get("pitch"),
+            "b": round(float(n.get("startBeat", 0.0)), 3),
+            "d": round(float(n.get("durationBeats", 0.0)), 3),
+            "h": n.get("hand"),
+            "v": n.get("velocity"),
+        }
+        for n in notes[:2500]
+    ]
+    selection = selected_ids[:400]
+
+    prompt = (
+        "You are Annie, a piano-score editing assistant inside IvoryPrep. "
+        "Translate the user's instruction into a STRICT JSON edit plan. "
+        "Allowed fields only: "
+        '{"dSemitones": int (-24..24), "dBeats": number (-8..8), "resizeBeats": number (-2..4), '
+        '"hand": "L"|"R"|null, "deleteBars": [int, ...], "quantizeGrid": number|null '
+        '(0.0625|0.125|0.25|0.5|1), "velocity": int|null (1..127), "explanation": string}. '
+        "Never invent note ids. Bar numbers are 1-based. If the instruction targets a "
+        "selection, leave bar fields empty; if it names bars, fill deleteBars or leave "
+        "everything 0/null. Omit fields that do not apply. "
+        f"tempo={bpm} bpm, timeSignature={time_signature}, "
+        f"selectedNoteCount={len(selection)}, totalNotes={len(compact_notes)}. "
+        f"Instruction: {instruction.strip()} "
+        f"Selected note ids: {json.dumps(selection)} "
+        f"Notes: {json.dumps(compact_notes, separators=(',', ':'))}"
+    )
+
+    body = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "responseMimeType": "application/json",
+            },
+        }
+    ).encode("utf-8")
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-3.5-flash-lite:generateContent?key={api_key}"
+    )
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        plan = json.loads(raw["candidates"][0]["content"]["parts"][0]["text"])
+    except Exception:
+        return None
+    if not isinstance(plan, dict):
+        return None
+
+    def _num(key: str, lo: float, hi: float, cast=float):
+        val = plan.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        return cast(max(lo, min(hi, val)))
+
+    clean: dict = {}
+    for key, lo, hi in (
+        ("dSemitones", -24, 24),
+        ("dBeats", -8, 8),
+        ("resizeBeats", -2, 4),
+        ("velocity", 1, 127),
+    ):
+        val = _num(key, lo, hi, int if key in ("dSemitones", "velocity") else float)
+        if val is not None and val != 0:
+            clean[key] = val
+    hand = plan.get("hand")
+    if hand in ("L", "R"):
+        clean["hand"] = hand
+    grid = _num("quantizeGrid", 0.0625, 1, float)
+    if grid is not None and grid > 0:
+        nearest = min([0.0625, 0.125, 0.25, 0.5, 1.0], key=lambda g: abs(g - grid))
+        clean["quantizeGrid"] = nearest
+    bars = plan.get("deleteBars")
+    if isinstance(bars, list):
+        clean["deleteBars"] = sorted(
+            {int(b) for b in bars if isinstance(b, (int, float)) and 1 <= int(b) <= 999}
+        )
+    explanation = plan.get("explanation")
+    clean["explanation"] = explanation.strip()[:280] if isinstance(explanation, str) else ""
+    return clean if any(k in clean for k in ("dSemitones", "dBeats", "resizeBeats", "hand", "deleteBars", "quantizeGrid", "velocity")) else None
+
+
 def _polish_chords_with_gemini(
     chords: list[dict],
     notes: list[dict],
@@ -1962,6 +2071,38 @@ def fastapi_app():
         song_type: Literal["auto", "solo_piano", "full_band", "full_mix"] = "auto"
         separator: Literal["auto", "htdemucs_6s", "bs_roformer_sw"] = "auto"
 
+    class EditNotesRequest(BaseModel):
+        instruction: str
+        notes: list[dict] = []
+        selectedIds: list[str] = []
+        bpm: float = 120.0
+        timeSignature: list[int] = [4, 4]
+
+    @web_app.post("/edit-notes")
+    def edit_notes(req: EditNotesRequest):
+        """Annie-style natural-language score edits (symbolic only, no audio).
+
+        Returns a validated edit plan the client applies to its own note list, so
+        every assistant change is undoable in the player. 503 when no Gemini key
+        is configured — the client then falls back to its local parser.
+        """
+        if not req.instruction.strip():
+            raise HTTPException(status_code=400, detail="Instruction is empty.")
+        if not os.getenv("GEMINI_API_KEY", "").strip():
+            raise HTTPException(
+                status_code=503,
+                detail="Gemini is not configured on this server (set GEMINI_API_KEY in the ivoryprep-gemini Modal secret).",
+            )
+        plan = _gemini_edit_plan(
+            req.instruction, req.notes, req.bpm, req.timeSignature, req.selectedIds
+        )
+        if plan is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Could not turn that instruction into a score edit. Try: 'transpose selection up 2', 'delete bar 8', 'left hand', 'quantize to 1/16'.",
+            )
+        return {"plan": plan, "engine": "gemini"}
+
     @web_app.get("/health")
     def health():
         v2_aug_ready = _find_transkun_v2_aug() is not None
@@ -1990,6 +2131,7 @@ def fastapi_app():
             "pm2s": PM2S_ENABLED,
             "bsRoformer": True,
             "geminiPolish": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+            "annieEdits": bool(os.getenv("GEMINI_API_KEY", "").strip()),
             "modes": ["auto", "full_band", "full_mix", "solo_piano"],
             "separators": ["auto", "htdemucs_6s", "bs_roformer_sw"],
         }

@@ -5,7 +5,6 @@ import {
   Copy,
   ExternalLink,
   FileAudio,
-  Gauge,
   Headphones,
   ListMusic,
   Loader2,
@@ -26,16 +25,41 @@ import {
   X,
 } from 'lucide-react';
 import { DEMO_REPERTOIRE } from './data/repertoire';
-import type { FingerNumber, Hand, KeyboardRange, SongData, StemMix, ViewMode } from './types/music';
+import type {
+  FingerNumber,
+  Hand,
+  KeyboardRange,
+  NoteEvent,
+  SongData,
+  StemMix,
+  ViewMode,
+} from './types/music';
 import { audioEngine } from './music/audioEngine';
 import { stemPlayer, type StemSlot } from './music/stemAudioPlayer';
 import { parseMidiFile } from './music/midiParser';
 import { computeSongFingerings } from './music/fingering';
+import { useSongHistory } from './music/useSongHistory';
+import {
+  applyAnniePlan,
+  parseAnnieLocally,
+  requestAnniePlan,
+  type AnniePlan,
+} from './music/annie';
+import { SongLibraryRail } from './components/SongLibraryRail';
+import { ScoreInspector } from './components/ScoreInspector';
+import {
+  arrangeNotes,
+  deleteNotes,
+  moveNotes,
+  quantizeNotes,
+  resizeNotes,
+  setHand,
+  withNotes,
+} from './music/editOps';
 import { beatToSec, noteStartSec, secToBeat } from './music/timing';
 import {
   buildEffectiveSong,
   effectiveBeatScale,
-  METER_OPTIONS,
   type MeterOption,
   type TempoOctave,
 } from './music/songView';
@@ -129,8 +153,19 @@ function parseYouTubeLink(raw: string): { kind: 'video' | 'playlist'; refId: str
 }
 
 export function App() {
-  const [songs, setSongs] = useState<SongData[]>(DEMO_REPERTOIRE);
+  // Song library with full undo/redo (every note edit is undoable)
+  const history = useSongHistory(DEMO_REPERTOIRE);
+  const songs = history.songs;
   const [activeSongId, setActiveSongId] = useState<string>(DEMO_REPERTOIRE[0].id);
+  const songsRef = useRef(songs);
+  songsRef.current = songs;
+  const commitSongs = history.commit;
+  const setSongs = useCallback(
+    (next: SongData[] | ((prev: SongData[]) => SongData[])) => {
+      commitSongs(typeof next === 'function' ? next(songsRef.current) : next);
+    },
+    [commitSongs]
+  );
   const song = useMemo(
     () => songs.find((s) => s.id === activeSongId) ?? songs[0],
     [songs, activeSongId]
@@ -144,6 +179,18 @@ export function App() {
   const [tempoOctave, setTempoOctave] = useState<TempoOctave>(1);
   // Meter override: re-groups bar lines & re-quantizes the beat grid in TS.
   const [meterOverride, setMeterOverride] = useState<MeterOption>('auto');
+  // RAW MIDI ⇄ Arranged (Songscription's "Arranged by" switch): arranged is a
+  // non-destructive playability pass rendered on top of the raw transcription.
+  const [arrangement, setArrangement] = useState<'raw' | 'arranged'>('raw');
+  const [arrangeLevel, setArrangeLevel] = useState<1 | 2 | 3>(1);
+  // Score editing: click notes to select, then edit; all edits are undoable.
+  const [editMode, setEditMode] = useState(false);
+  const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set());
+  const [editedSongIds, setEditedSongIds] = useState<Set<string>>(new Set());
+  // Annie (natural-language edits)
+  const [annieValue, setAnnieValue] = useState('');
+  const [annieBusy, setAnnieBusy] = useState(false);
+  const [annieStatus, setAnnieStatus] = useState<string | null>(null);
   const [transpose, setTranspose] = useState(0);
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('song-plus-piano');
@@ -160,9 +207,17 @@ export function App() {
   // valves. All rendering, scheduling, and the metronome read this so bar lines,
   // beats, and BPM re-group instantly without re-transcribing. Exact audio seconds
   // on notes are preserved, so playback never drifts from original.mp3.
+  // Arranged view (non-destructive): the raw transcription is always kept, the
+  // playability pass only changes what is rendered/played.
+  const displaySong = useMemo(
+    () =>
+      arrangement === 'arranged' ? withNotes(song, arrangeNotes(song.notes, arrangeLevel)) : song,
+    [song, arrangement, arrangeLevel]
+  );
+
   const viewSong = useMemo(
-    () => buildEffectiveSong(song, { tempoOctave, meter: meterOverride }),
-    [song, tempoOctave, meterOverride]
+    () => buildEffectiveSong(displaySong, { tempoOctave, meter: meterOverride }),
+    [displaySong, tempoOctave, meterOverride]
   );
 
   const [showMixer, setShowMixer] = useState(false);
@@ -263,6 +318,8 @@ export function App() {
     setLoopEnabled(false);
     beatRef.current = 0;
     setCurrentBeat(0);
+    setSelectedNoteIds(new Set());
+    setArrangement('raw');
   }, [activeSongId]);
 
   // Audio-clock anchor for Piano Only mode (or when no real audio stem is attached)
@@ -721,6 +778,181 @@ export function App() {
     );
   }, [viewSong.chords, currentBeat]);
 
+  // ---------------------------------------------------------------------------
+  // Score editing (Songscription-style "change any note") + undo/redo
+  // ---------------------------------------------------------------------------
+  const applyNoteEdit = useCallback(
+    (mutator: (notes: NoteEvent[]) => NoteEvent[]) => {
+      history.commitSong(activeSongId, (s) => {
+        const nextNotes = mutator(s.notes);
+        return nextNotes === s.notes ? s : withNotes(s, nextNotes);
+      });
+      setEditedSongIds((prev) => (prev.has(activeSongId) ? prev : new Set(prev).add(activeSongId)));
+    },
+    [history, activeSongId]
+  );
+
+  const handleSelectNotes = useCallback((ids: string[], additive: boolean) => {
+    setSelectedNoteIds((prev) => {
+      if (ids.length === 0) return prev.size === 0 ? prev : new Set<string>();
+      if (!additive) return new Set(ids);
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const nudgeSelection = useCallback(
+    (dSemitones: number, dBeats: number) => {
+      if (selectedNoteIds.size === 0) return;
+      applyNoteEdit((notes) => moveNotes(notes, selectedNoteIds, { dSemitones, dBeats }));
+    },
+    [applyNoteEdit, selectedNoteIds]
+  );
+
+  const deleteSelection = useCallback(() => {
+    if (selectedNoteIds.size === 0) return;
+    applyNoteEdit((notes) => deleteNotes(notes, selectedNoteIds));
+    setSelectedNoteIds(new Set());
+    showToast('Deleted selected notes');
+  }, [applyNoteEdit, selectedNoteIds, showToast]);
+
+  const changeSelectionHand = useCallback(
+    (hand: Hand) => {
+      if (selectedNoteIds.size === 0) return;
+      applyNoteEdit((notes) => setHand(notes, selectedNoteIds, hand));
+    },
+    [applyNoteEdit, selectedNoteIds]
+  );
+
+  const resizeSelection = useCallback(
+    (dBeats: number) => {
+      if (selectedNoteIds.size === 0) return;
+      applyNoteEdit((notes) => resizeNotes(notes, selectedNoteIds, dBeats));
+    },
+    [applyNoteEdit, selectedNoteIds]
+  );
+
+  const quantizeSelection = useCallback(
+    (gridBeats: number) => {
+      if (selectedNoteIds.size === 0) return;
+      applyNoteEdit((notes) => quantizeNotes(notes, selectedNoteIds, gridBeats));
+      showToast(`Quantized to 1/${Math.round(4 / Math.max(0.0625, gridBeats))} note grid`);
+    },
+    [applyNoteEdit, selectedNoteIds, showToast]
+  );
+
+  const selectedNotes = useMemo(
+    () => viewSong.notes.filter((n) => selectedNoteIds.has(n.id)),
+    [viewSong.notes, selectedNoteIds]
+  );
+
+  // Editing shortcuts: arrows = pitch/time, Delete = remove, Ctrl/Cmd+Z = undo
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const mod = e.metaKey || e.ctrlKey;
+
+      if (mod && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) history.redo();
+        else history.undo();
+        return;
+      }
+      if (!editMode) return;
+      const step = e.shiftKey ? 0.25 : 1;
+      if (selectedNoteIds.size === 0) return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        deleteSelection();
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        // Shift = move in time, plain = transpose by a semitone
+        e.preventDefault();
+        if (e.altKey) {
+          nudgeSelection(0, e.key === 'ArrowUp' ? -step : step);
+        } else {
+          nudgeSelection(e.key === 'ArrowUp' ? 1 : -1, 0);
+        }
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const d = e.key === 'ArrowRight' ? (e.altKey ? 1 : 0.25) : e.altKey ? -1 : -0.25;
+        nudgeSelection(0, d);
+      } else if (e.key === '[' || e.key === ']') {
+        e.preventDefault();
+        resizeSelection(e.key === ']' ? 0.25 : -0.25);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    editMode,
+    selectedNoteIds,
+    deleteSelection,
+    nudgeSelection,
+    resizeSelection,
+    history,
+  ]);
+
+  const handleAnnieSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const instruction = annieValue.trim();
+    if (!instruction) return;
+    setAnnieBusy(true);
+    setAnnieStatus(null);
+    const selectionIds = Array.from(selectedNoteIds);
+    try {
+      let plan: AnniePlan | null = null;
+      let engine: 'gemini' | 'local' = 'gemini';
+      let remoteError: unknown = null;
+      try {
+        plan = await requestAnniePlan(backendUrl, { instruction, song, selectedIds: selectionIds });
+      } catch (err) {
+        remoteError = err;
+        plan = parseAnnieLocally(instruction);
+        engine = 'local';
+      }
+      if (!plan) {
+        throw remoteError instanceof Error
+          ? remoteError
+          : new Error(
+              'I could not turn that into an edit. Try "transpose up 2", "delete bar 8", "left hand", or "quantize to 1/16".'
+            );
+      }
+      const result = applyAnniePlan(song, plan, selectionIds);
+      history.commitSong(activeSongId, () => result.song);
+      setEditedSongIds((prev) => new Set(prev).add(activeSongId));
+      setAnnieStatus(
+        `${plan.explanation || result.applied.join(' · ') || 'Applied'}${engine === 'local' ? ' · local rules' : ''}`
+      );
+      setAnnieValue('');
+    } catch (err) {
+      setAnnieStatus(err instanceof Error ? err.message : 'Annie could not apply that.');
+    } finally {
+      setAnnieBusy(false);
+    }
+  };
+
+  const handleRemoveSong = (id: string) => {
+    if (songs.length <= 1) return;
+    setSongs((prev) => prev.filter((s) => s.id !== id));
+    if (id === activeSongId) {
+      const remaining = songs.filter((s) => s.id !== id);
+      if (remaining.length > 0) setActiveSongId(remaining[0].id);
+    }
+  };
+
+  const selectedSummary = useMemo(() => {
+    if (selectedNotes.length === 0) return null;
+    const pitches = [...new Set(selectedNotes.map((n) => n.pitch))].sort((a, b) => a - b);
+    const hands = new Set(selectedNotes.map((n) => n.hand));
+    const handLabel = hands.size === 1 ? (hands.has('L') ? 'left hand' : 'right hand') : 'both hands';
+    return `${handLabel} · ${pitches.length} pitch${pitches.length === 1 ? '' : 'es'}`;
+  }, [selectedNotes]);
+
   const handleImportGigPackOrMidi = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -1008,6 +1240,20 @@ export function App() {
 
   return (
     <div className="app-shell">
+      {/* Left rail: song library (Songscription-style) */}
+      <SongLibraryRail
+        songs={songs}
+        activeSongId={activeSongId}
+        onSelect={(id) => {
+          setActiveSongId(id);
+          setShowSetlist(false);
+        }}
+        onNewImport={() => setShowSetlist(true)}
+        onRemove={handleRemoveSong}
+        hasAudio={(id) => songAudioBuffersRef.current.has(id)}
+        hasEdit={(id) => editedSongIds.has(id)}
+      />
+
       {/* Top Bar */}
       <header className="top-bar">
         <div className="brand-group">
@@ -1103,6 +1349,8 @@ export function App() {
               muteLH={mix.muteLH}
               muteRH={mix.muteRH}
               onSeekBeat={seekBeat}
+              selectedNoteIds={selectedNoteIds}
+              onSelectNotes={handleSelectNotes}
             />
           </section>
         )}
@@ -1119,6 +1367,10 @@ export function App() {
               fingerByNoteId={fingerByNoteId}
               showFingerings={showFingerings}
               onScrubBeat={seekBeat}
+              editMode={editMode}
+              selectedNoteIds={selectedNoteIds}
+              onSelectNotes={handleSelectNotes}
+              onNudgeSelection={nudgeSelection}
             />
           </section>
         )}
@@ -1300,6 +1552,49 @@ export function App() {
           </div>
         </div>
       </footer>
+
+      {/* Right inspector: arrangement, editing, Annie, tempo & meter */}
+      <ScoreInspector
+        arrangement={arrangement}
+        onArrangement={(next) => {
+          setArrangement(next);
+          setSelectedNoteIds(new Set());
+        }}
+        arrangeLevel={arrangeLevel}
+        onArrangeLevel={setArrangeLevel}
+        rawNoteCount={song.notes.length}
+        arrangedNoteCount={Math.max(0, viewSong.notes.length)}
+        editMode={editMode}
+        onEditMode={(next) => {
+          setEditMode(next);
+          if (next) setArrangement('raw');
+          if (!next) setSelectedNoteIds(new Set());
+        }}
+        selectedCount={selectedNoteIds.size}
+        selectedSummary={selectedSummary}
+        onNudge={nudgeSelection}
+        onResize={resizeSelection}
+        onHand={changeSelectionHand}
+        onQuantize={quantizeSelection}
+        onDeleteSelection={deleteSelection}
+        canUndo={history.canUndo}
+        canRedo={history.canRedo}
+        onUndo={history.undo}
+        onRedo={history.redo}
+        tempoOctave={tempoOctave}
+        onTempoOctave={setTempoOctave}
+        meterOverride={meterOverride}
+        onMeter={setMeterOverride}
+        detectedBpm={song.bpm}
+        effectiveBpm={viewSong.bpm}
+        timeSignature={viewSong.timeSignature}
+        barCount={Math.max(1, Math.ceil(viewSong.totalBeats / getBeatsPerBar(viewSong.timeSignature)))}
+        annieValue={annieValue}
+        onAnnieValue={setAnnieValue}
+        onAnnieSubmit={handleAnnieSubmit}
+        annieBusy={annieBusy}
+        annieStatus={annieStatus}
+      />
 
       {/* Stem Mixer Popover */}
       {showMixer && (
@@ -1497,89 +1792,6 @@ export function App() {
               </div>
               <input type="file" accept="audio/*,.mp3,.wav,.m4a" hidden onChange={(e) => handleLoadStem('band', e)} />
             </label>
-
-            {/* Tempo & Meter safety valves — fix 136-vs-71 BPM and 4/4-vs-12/8
-                errors instantly without re-transcribing the audio. */}
-            <div className="drawer-section-title">
-              <Gauge size={15} /> Tempo &amp; Meter
-            </div>
-            <div className="meter-override-block">
-              <div className="meter-override-row">
-                <span className="meter-override-label">Tempo</span>
-                <div className="segmented" role="group" aria-label="Tempo octave">
-                  {([0.5, 1, 2] as const).map((oct) => (
-                    <button
-                      key={oct}
-                      type="button"
-                      className={`seg-btn ${tempoOctave === oct ? 'active' : ''}`}
-                      onClick={() => setTempoOctave(oct as TempoOctave)}
-                      title={
-                        oct === 0.5
-                          ? 'Halve the tempo (fixes 2× errors like 136 → 68 BPM)'
-                          : oct === 2
-                            ? 'Double the tempo (fixes 0.5× / half-time detections)'
-                            : 'Use the detected tempo'
-                      }
-                    >
-                      {oct === 0.5 ? '×0.5' : oct === 2 ? '×2' : '1×'}
-                    </button>
-                  ))}
-                </div>
-                <span className="meter-override-value">
-                  {viewSong.timeSignature[1] === 8 && viewSong.timeSignature[0] % 3 === 0
-                    ? '♩.='
-                    : ''}
-                  {Math.round(viewSong.bpm)} BPM
-                  {tempoOctave !== 1 ? ` (detected ${Math.round(song.bpm)})` : ''}
-                </span>
-              </div>
-              <div className="meter-override-row">
-                <span className="meter-override-label">Meter</span>
-                <div className="segmented" role="group" aria-label="Meter override">
-                  {METER_OPTIONS.map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      className={`seg-btn ${meterOverride === m ? 'active' : ''}`}
-                      onClick={() => setMeterOverride(m)}
-                      title={
-                        m === 'auto'
-                          ? `Use detected meter (${song.timeSignature[0]}/${song.timeSignature[1]})`
-                          : `Force ${m} bar lines and re-quantize the beat grid`
-                      }
-                    >
-                      {m === 'auto' ? 'Auto' : m}
-                    </button>
-                  ))}
-                </div>
-                <span className="meter-override-value">
-                  {viewSong.timeSignature[0]}/{viewSong.timeSignature[1]}
-                </span>
-              </div>
-              {(tempoOctave !== 1 || meterOverride !== 'auto') && (
-                <div className="meter-override-row">
-                  <span className="meter-override-label" />
-                  <button
-                    type="button"
-                    className="mini-btn"
-                    onClick={() => {
-                      setTempoOctave(1);
-                      setMeterOverride('auto');
-                    }}
-                  >
-                    Reset to detected
-                  </button>
-                  <span className="meter-override-value">
-                    {Math.ceil(viewSong.totalBeats / getBeatsPerBar(viewSong.timeSignature))} bars
-                  </span>
-                </div>
-              )}
-            </div>
-            <p className="drawer-hint">
-              Beat tracking sometimes doubles the tempo (136 instead of 71) or reads 12/8 as
-              4/4. These overrides re-group bar lines in the player only — your audio and
-              notes are never re-transcribed.
-            </p>
 
             {/* 3. Optional YouTube Link via Live Colab Backend */}
             <div className="drawer-section-title">

@@ -22,6 +22,10 @@ interface SheetMusicViewProps {
   muteLH: boolean;
   muteRH: boolean;
   onSeekBeat: (beat: number) => void;
+  /** Score editing: selected note ids render with a teal ring */
+  selectedNoteIds?: Set<string>;
+  /** Click a chord column to select every note in it (shift = add) */
+  onSelectNotes?: (ids: string[], additive: boolean) => void;
 }
 
 // Refined compact engraving proportions with generous chord-symbol headroom
@@ -56,6 +60,8 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
   muteLH,
   muteRH,
   onSeekBeat,
+  selectedNoteIds,
+  onSelectNotes,
 }) => {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const [sigNum, sigDen] = song.timeSignature;
@@ -774,9 +780,42 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             const isSixteenth = col.maxDuration < 0.36;
             const hasRightOffset = col.notes.some((n) => n.headOffsetX > 0);
             const hasLeftOffset = col.notes.some((n) => n.headOffsetX < 0);
+            const colSelected =
+              !!selectedNoteIds && col.notes.some((n) => selectedNoteIds.has(n.id));
 
             return (
-              <g key={col.key} opacity={col.isMuted ? 0.42 : 1}>
+              <g
+                key={col.key}
+                opacity={col.isMuted ? 0.42 : 1}
+                className={onSelectNotes ? 'note-col clickable' : 'note-col'}
+                onClick={
+                  onSelectNotes
+                    ? (e) => {
+                        e.stopPropagation();
+                        onSelectNotes(
+                          col.notes.map((n) => n.id),
+                          e.shiftKey
+                        );
+                      }
+                    : undefined
+                }
+              >
+                {colSelected && (
+                  <rect
+                    x={col.x - 12}
+                    y={Math.min(...col.notes.map((n) => n.y)) - 8}
+                    width={24}
+                    height={
+                      Math.max(...col.notes.map((n) => n.y)) -
+                      Math.min(...col.notes.map((n) => n.y)) +
+                      16
+                    }
+                    rx={5}
+                    fill="rgba(20, 184, 166, 0.18)"
+                    stroke="rgba(20, 184, 166, 0.9)"
+                    strokeWidth={1}
+                  />
+                )}
                 {col.ledgerYs.map((ly, li) => (
                   <line
                     key={li}
