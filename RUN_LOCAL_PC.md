@@ -1,0 +1,139 @@
+# Run transcription on your own PC (GTX 1080, 8 GB)
+
+Same pipeline as the free Colab notebook — Transkun V2 + de-reverb + optional
+stem separation + PM2S tempo/meter/key — but running on your own GPU, with no
+session limits, no changing URLs and no uploads leaving your network.
+
+Your GTX 1080 is Pascal (compute 6.1, 8 GB). That runs this stack comfortably in
+fp32. Expect roughly **1–2 minutes per 4-minute song** with demucs separation,
+**20–40 seconds** for solo piano.
+
+---
+
+## 0. Why you were getting `404` on the phone
+
+The app remembers the last **Server URL** you typed. Right now it remembers the
+old (dead) Modal address, so every upload went to a server that no longer exists.
+That is all the 404 means.
+
+Two free replacements:
+
+| | Effort | Needs | Speed |
+|---|---|---|---|
+| **A. Colab tunnel** | open notebook → run section 7 → paste URL | a Colab tab open | fast (T4) |
+| **B. This PC server** | one-time install → `python backend/serve.py --tunnel` | PC on | fast (your 1080) |
+
+Either way the fix on the phone is the same: **drawer → Advanced: live server
+transcription → Server URL → paste → Recheck turns green → upload.**
+
+You can also clear the dead address: tap **Forget** in that panel.
+
+---
+
+## 1. One-time install (Windows)
+
+1. **Python 3.11** from python.org — tick *Add python.exe to PATH*.
+2. **ffmpeg** and **cloudflared**:
+
+   ```powershell
+   winget install Gyan.FFmpeg
+   winget install Cloudflare.cloudflared
+   ```
+
+   (Close and reopen the terminal afterwards so PATH refreshes.)
+
+3. **torch with Pascal support** (this is the step that matters — the default
+   PyPI wheel can leave `torch.cuda.is_available()` False on a 1080):
+
+   ```powershell
+   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118
+   python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+   ```
+
+   You want `True NVIDIA GeForce GTX 1080`.
+
+4. **The rest**:
+
+   ```powershell
+   cd ivoryprep
+   pip install -r backend/requirements-local.txt
+   ```
+
+5. **Optional but recommended — Transkun V2 Aug weights** (better pedal and
+   note accuracy). Put the `.pt` + `.conf` pair anywhere under
+   `backend/models/transkun_v2_aug/`. If you skip this, the server uses the
+   stock Transkun V2 weights, which still work.
+
+---
+
+## 2. Start it
+
+```powershell
+python backend/serve.py --tunnel
+```
+
+You get:
+
+```
+IvoryPrep local backend
+  torch      : 2.4.1+cu118
+  cuda       : True  NVIDIA GeForce GTX 1080 8.0
+  ...
+  LAN URL    : http://192.168.0.14:8000
+================================================================
+HTTPS URL (works on mobile data) — paste into IvoryPrep:
+   https://some-words-here.trycloudflare.com
+================================================================
+```
+
+Paste that `https://….trycloudflare.com` URL into the app's **Server URL**.
+The status row turns green with `v16`, and **Upload MP3** now works on the phone.
+
+`--tunnel` matters because GitHub Pages is served over HTTPS, and browsers refuse
+to let an HTTPS page call a plain `http://192.168.x.x` address (mixed content).
+The tunnel gives you an HTTPS door to the same PC.
+
+### Useful flags
+
+```powershell
+python backend/serve.py                              # LAN only (no tunnel)
+python backend/serve.py --tunnel --song-type solo_piano
+python backend/serve.py --tunnel --model hybrid      # Transkun + ByteDance fusion
+python backend/serve.py --app piano-practice-pwa/dist --tunnel
+python backend/serve.py --separator bs_roformer_sw   # try only if VRAM allows
+python backend/serve.py --work-dir D:\ivoryprep-work # scratch space for big WAVs
+```
+
+`--app` also serves the built player from the same machine, so you get one origin
+and no mixed-content problem even without a tunnel — just open
+`http://192.168.0.14:8000` on the phone (build it first:
+`cd piano-practice-pwa && npm run build`).
+
+---
+
+## 3. 8 GB VRAM notes
+
+- **`htdemucs_6s` (default)** — comfortable, 4–6 GB peak. Keep it.
+- **`bs_roformer_sw`** — the Colab default, noticeably cleaner stems, but it can
+  OOM at 8 GB. Try it with `--separator bs_roformer_sw`; if you see
+  `CUDA out of memory`, go back to demucs.
+- Solo piano doesn't need separation at all: `--song-type solo_piano` skips it
+  and runs 3–5× faster.
+- If the GPU is also driving your display, 8 GB can feel tight on long songs —
+  `--work-dir` on a fast disk helps, and closing Chrome tabs helps more.
+
+---
+
+## 4. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `/health` green but upload says `500` | Watch the console — usually `ffmpeg` or `transkun` missing from PATH, or a `.mp3` that ffmpeg can't decode. |
+| `torch.cuda.is_available()` is `False` | Reinstall torch with the `cu118` index (step 1.3). Pascal needs the older CUDA build. |
+| `CUDA out of memory` | Use `--separator htdemucs_6s`, or `--song-type solo_piano`. |
+| Phone can't reach the LAN URL | Windows Defender Firewall → allow Python on *Private* networks, and keep both devices on the same Wi-Fi. |
+| Phone still shows the old 404 | The tunnel URL is new each run — re-paste it, or tap **Forget** then paste. |
+| Tunnel URL loads but uploads fail | The PC server must stay running while you transcribe; closing the terminal kills it. |
+
+The server keeps a job queue, so tapping Upload twice just queues the second song
+instead of fighting the GPU.

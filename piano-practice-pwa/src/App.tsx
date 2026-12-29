@@ -20,6 +20,7 @@ import {
   Settings2,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Upload,
   Volume2,
   VolumeX,
@@ -96,10 +97,18 @@ const BACKEND_URL_KEY = 'ivoryprep_backend_url_v2';
 // Zero-cost default: no server. Importing a Colab bundle needs no backend at all;
 // the live server is an optional extra you can point at in Advanced.
 const DEFAULT_BACKEND_URL = '';
-const BACKEND_ACTIONS_URL =
-  'https://github.com/towntreasuregroceries/ivoryprep/actions/workflows/deploy-modal.yml';
 const COLAB_URL =
   'https://colab.research.google.com/github/towntreasuregroceries/ivoryprep/blob/main/IvoryPrep_0Bob_Pipeline.ipynb';
+const LOCAL_PC_GUIDE_URL =
+  'https://github.com/towntreasuregroceries/ivoryprep/blob/main/RUN_LOCAL_PC.md';
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
 
 function isWebpageUrl(url: string): boolean {
   const low = url.toLowerCase();
@@ -168,7 +177,14 @@ interface BackendHealth {
 /** Human-readable diagnosis for a failed backend call (fetch vs HTTP). */
 function describeBackendFailure(err: unknown, apiBase: string, code?: number): string {
   if (code === 404) {
-    return `Transcription server returned 404 — nothing is answering at that URL. If you are using the Colab tunnel, re-run section 7 and paste the new URL (it changes every session). Otherwise the Modal app is stopped.`;
+    const host = (() => {
+      try {
+        return new URL(apiBase).host;
+      } catch {
+        return apiBase;
+      }
+    })();
+    return `Transcription server returned 404 — nothing is answering at ${host}. That saved URL is dead: re-run section 7 in the notebook and paste the fresh tunnel URL, or run backend/serve.py on your PC and paste its URL. Tap Forget to clear the dead address.`;
   }
   if (code === 429) {
     return `Transcription server is rate-limited (HTTP 429). Wait a minute and retry, or use Colab.`;
@@ -177,7 +193,7 @@ function describeBackendFailure(err: unknown, apiBase: string, code?: number): s
     return `Transcription server failed (HTTP ${code}). This is a backend error, not your audio — retry, or use Colab.`;
   }
   if (err instanceof TypeError) {
-    return `Couldn't reach ${apiBase} from this device (network/CORS). The Modal app may be stopped or blocked on this connection — check the backend status, redeploy from GitHub Actions, or use Colab.`;
+    return `Couldn't reach ${apiBase} from this device (network/CORS). The server may be stopped, or the phone is blocking it — on a LAN address that is usually Chrome refusing plain http from an https page, so use a tunnel URL instead.`;
   }
   return err instanceof Error ? err.message : 'Transcription failed.';
 }
@@ -310,8 +326,8 @@ export function App() {
           code: res.status,
           detail:
             res.status === 404
-              ? 'Modal app not deployed/stopped (404)'
-              : `Server responded HTTP ${res.status}`,
+              ? `Nothing answering at ${hostOf(apiBase)} (404)`
+              : `${hostOf(apiBase)} responded HTTP ${res.status}`,
           checkedAt: Date.now(),
         };
         setBackendHealth(bad);
@@ -336,6 +352,30 @@ export function App() {
     } finally {
       window.clearTimeout(timer);
     }
+  }, [backendUrl]);
+
+  // If no server is configured, check whether the page itself is being served by
+  // backend/serve.py (--app mode). Then the API is same-origin: adopt it silently
+  // so the phone connects with zero typing and no mixed-content problems.
+  useEffect(() => {
+    if (backendUrl.trim()) return;
+    const origin = window.location.origin;
+    if (!/^https?:$/.test(window.location.protocol)) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${origin}/health`, { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const body = (await res.json()) as { ok?: boolean; localServer?: boolean };
+        if (cancelled || body?.ok !== true) return;
+        setBackendUrl(origin);
+      } catch {
+        // Not served by our backend — stay offline-only.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [backendUrl]);
 
   // Probe the optional backend only when one is actually configured
@@ -1181,10 +1221,24 @@ export function App() {
       });
     }
 
+    let pianoName: string | null = null;
+    if (payload.pianoAudioBase64) {
+      const ctx = audioEngine.ensureContext();
+      const bin = Uint8Array.from(atob(payload.pianoAudioBase64), (c) => c.charCodeAt(0));
+      const pianoBuf = await ctx.decodeAudioData(bin.buffer.slice(0));
+      pianoName = `${newSong.title} (piano stem)`;
+      stemPlayer.loadStemBuffer('piano', pianoBuf, pianoName);
+    }
+
     setSongs((prev) => [newSong, ...prev]);
     setActiveSongId(newSong.id);
     setPlaybackMode('song-plus-piano');
     setShowSetlist(false);
+    setStemNames((prev) => ({
+      ...prev,
+      piano: pianoName ?? prev.piano,
+      band: payload.bandAudioBase64 ? `${newSong.title}.mp3` : prev.band,
+    }));
     const modeTag = payload.detectedMode ? ` · ${payload.detectedMode.replace('_', ' ')}` : '';
     showToast(`Transcribed ${newSong.notes.length} notes${modeTag} from ${sourceLabel}!`);
   };
@@ -1994,8 +2048,10 @@ export function App() {
                     <ExternalLink size={12} /> Open the notebook (section 7)
                   </a>
                   <p className="server-setup-note">
-                    A Modal deploy of the same API works too, if you ever raise its limit. The URL
-                    changes every Colab session, so re-paste it when the runtime restarts.
+                    Have a gaming PC? <a href={LOCAL_PC_GUIDE_URL} target="_blank" rel="noreferrer">
+                      Run the same backend on your own GPU
+                    </a> — no session limits, and the URL is yours. Either way the address
+                    changes between runs, so re-paste it when the server restarts.
                   </p>
                 </div>
             {/* 1. Audio Source Type */}
@@ -2114,14 +2170,33 @@ export function App() {
               </button>
             </div>
             {backendHealth.state === 'http-error' || backendHealth.state === 'unreachable' ? (
-              <div className="backend-fix-row">
-                <a className="copy-btn" href={BACKEND_ACTIONS_URL} target="_blank" rel="noreferrer">
-                  <ExternalLink size={12} /> Redeploy backend
-                </a>
-                <a className="copy-btn" href={COLAB_URL} target="_blank" rel="noreferrer">
-                  <ExternalLink size={12} /> Open Colab
-                </a>
-              </div>
+              <>
+                <div className="backend-fix-row">
+                  {backendUrl ? (
+                    <button
+                      type="button"
+                      className="copy-btn"
+                      onClick={() => {
+                        setBackendUrl('');
+                        setBackendHealth({ state: 'idle' });
+                        showToast('Cleared the dead server URL.');
+                      }}
+                    >
+                      <Trash2 size={12} /> Forget URL
+                    </button>
+                  ) : null}
+                  <a className="copy-btn" href={COLAB_URL} target="_blank" rel="noreferrer">
+                    <ExternalLink size={12} /> Open Colab
+                  </a>
+                  <a className="copy-btn" href={LOCAL_PC_GUIDE_URL} target="_blank" rel="noreferrer">
+                    <ExternalLink size={12} /> Run on your PC
+                  </a>
+                </div>
+                <p className="yt-hint-text">
+                  The URL above is what the phone is calling. A Colab tunnel or a PC server both
+                  change their address between runs — paste the current one, or tap Forget.
+                </p>
+              </>
             ) : null}
 
             {isDefaultModalBackend && (
