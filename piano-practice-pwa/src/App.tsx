@@ -358,7 +358,10 @@ export function App() {
   // backend/serve.py (--app mode). Then the API is same-origin: adopt it silently
   // so the phone connects with zero typing and no mixed-content problems.
   useEffect(() => {
-    if (backendUrl.trim()) return;
+    // Skip only when a *remote* server is configured; a saved localhost URL from a
+    // previous run can point at a dead port, so still verify against this origin.
+    const savedIsLocal = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/i.test(backendUrl.trim());
+    if (backendUrl.trim() && !savedIsLocal) return;
     const origin = window.location.origin;
     if (!/^https?:$/.test(window.location.protocol)) return;
     let cancelled = false;
@@ -368,7 +371,9 @@ export function App() {
         if (!res.ok || cancelled) return;
         const body = (await res.json()) as { ok?: boolean; localServer?: boolean };
         if (cancelled || body?.ok !== true) return;
-        setBackendUrl(origin);
+        if (origin.replace(/\/+$/, '') !== backendUrl.trim().replace(/\/+$/, '')) {
+          setBackendUrl(origin);
+        }
       } catch {
         // Not served by our backend — stay offline-only.
       }

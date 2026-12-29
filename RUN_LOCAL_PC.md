@@ -10,7 +10,40 @@ fp32. Expect roughly **1–2 minutes per 4-minute song** with demucs separation,
 
 ---
 
-## 0. Why you were getting `404` on the phone
+## A. PC only, no phone (the simplest setup)
+
+1. Double-click **`run_windows.bat`**.
+2. Wait for the browser to open **http://localhost:8000** — that *is* the app.
+3. Tap the ☰ drawer → **Upload MP3 / Audio to Transcribe** → pick a song.
+
+That's it. No tunnel, no pasting URLs, no phone: the same process serves the
+player and the API on one address, and the app auto-detects the server it was
+loaded from (the status row turns green on its own).
+
+Notes for the PC-only path:
+
+- **Keyboard is king here:** `Space` play/pause, arrows to nudge the selected
+  note, `Alt+↑/↓` octave, `Alt+-` hand reassignment, `[` `]` shorten/lengthen,
+  `Ctrl/Cmd+Z` undo. The inspector column is visible on a wide screen, so **Ask
+  Tony** is right there.
+- **Install it as a desktop app:** in Chrome/Edge, ⋮ → *Cast, save and share* →
+  *Install page as app* / *Apps* → *Install this site as an app*. It gets its own
+  window and works with the server closed (import/ZIP + practice still work).
+- **No tunnel needed.** Skip the `https://….trycloudflare.com` line entirely; it
+  only matters when a *phone* has to reach the PC.
+- **Re-running the launcher** later just starts the server again — `dist/` and
+  `.venv` are kept, so it goes straight to "Starting".
+- **Keep the console window open** while transcribing. Closing it stops the
+  server; the app keeps running, but uploads stop until you start it again.
+
+If you'd rather use the hosted player on the PC (e.g. to keep bookmarks with the
+phone), open the Pages URL and paste `http://localhost:8000` into **Server URL**.
+Chrome treats `localhost` as a trusted origin, so that specific address is not
+blocked as mixed content — a LAN IP like `192.168.x.x` *is*.
+
+---
+
+## B. Why you were getting `404` on the phone
 
 The app remembers the last **Server URL** you typed. Right now it remembers the
 old (dead) Modal address, so every upload went to a server that no longer exists.
@@ -32,7 +65,7 @@ You can also clear the dead address: tap **Forget** in that panel.
 
 | | Phone | PC |
 |---|---|---|
-| Practise / play / edit / Tony | ✅ browser or installed PWA | ✅ browser |
+| Practise / play / edit / Tony | ✅ browser or installed PWA | ✅ browser (*or* as an installed app) |
 | Import a Colab ZIP | ✅ | ✅ |
 | **Run the transcription model** | ❌ (no GPU, model far too big) | ✅ `backend/serve.py` or Colab |
 
